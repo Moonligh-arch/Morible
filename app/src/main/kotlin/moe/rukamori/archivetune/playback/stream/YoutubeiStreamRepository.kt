@@ -8,10 +8,12 @@
 package moe.rukamori.archivetune.playback.stream
 
 import android.content.Context
+import android.net.ConnectivityManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import moe.rukamori.archivetune.constants.AudioQuality
+import moe.rukamori.archivetune.constants.PlayerStreamClient
 import moe.rukamori.archivetune.innertube.NetworkGatekeeper
 import moe.rukamori.archivetune.innertube.PlaybackAuthState
 import moe.rukamori.archivetune.innertube.YouTube
@@ -22,6 +24,7 @@ import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiFailureKind
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiResolutionPriority
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiResolver
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiStreamRequest
+import moe.rukamori.archivetune.utils.StreamClientUtils
 import moe.rukamori.archivetune.utils.YTPlayerUtils
 import moe.rukamori.archivetune.utils.potoken.BotGuardTokenGenerator
 import okhttp3.Call
@@ -46,6 +49,7 @@ class YoutubeiStreamRepository
     constructor(
         @ApplicationContext context: Context,
     ) : AudioStreamRepository {
+        private val appContext = context.applicationContext
         private val resolver =
             YoutubeiResolver(
                 context = context,
@@ -188,6 +192,7 @@ class YoutubeiStreamRepository
                 }
 
             val resolvedUrl = resolved.url.toHttpUrlOrNull()
+            val alignedHeaders = buildAlignedStreamHeaders(resolved.url, resolved.requestHeaders)
             val verifiedStream =
                 resolvedUrl?.let { url ->
                     verifyGvsPoToken(
@@ -196,10 +201,12 @@ class YoutubeiStreamRepository
                         authState = authState,
                         streamUrl = url,
                         contentLength = resolved.contentLength,
-                        requestHeaders = resolved.requestHeaders,
+                        requestHeaders = alignedHeaders,
                     )
                 }
             val streamUrl = verifiedStream?.url ?: resolvedUrl
+            val finalUrl = streamUrl?.toString() ?: resolved.url
+            val finalHeaders = buildAlignedStreamHeaders(finalUrl, alignedHeaders)
             val tokenBinding =
                 verifiedStream?.binding?.name?.lowercase()
                     ?: if (streamUrl?.queryParameter("pot").isNullOrBlank()) "missing" else "unverified"
@@ -214,13 +221,13 @@ class YoutubeiStreamRepository
                 streamUrl?.queryParameter("n")?.startsWith("enhanced_except_") == true,
                 !streamUrl?.queryParameter("sig").isNullOrBlank() ||
                     !streamUrl?.queryParameter("signature").isNullOrBlank(),
-                resolved.requestHeaders.any { (name, value) -> name.equals("User-Agent", ignoreCase = true) && value.isNotBlank() },
+                finalHeaders.any { (name, value) -> name.equals("User-Agent", ignoreCase = true) && value.isNotBlank() },
                 YouTube.streamOkHttpProxy.type().name,
                 YouTube.streamOkHttpProxy.type().name,
             )
             return ResolvedAudioStream(
-                url = streamUrl?.toString() ?: resolved.url,
-                requestHeaders = resolved.requestHeaders,
+                url = finalUrl,
+                requestHeaders = finalHeaders,
                 formatId = resolved.formatId,
                 mimeType = resolved.mimeType,
                 codecs = resolved.codecs,
@@ -239,6 +246,89 @@ class YoutubeiStreamRepository
                 playbackTrackingUrl = resolved.playbackTrackingUrl,
                 gvsPoTokenBinding = verifiedStream?.binding,
                 gvsPoTokenMinterGeneration = verifiedStream?.minterGeneration,
+            )
+        }
+
+        internal suspend fun resolveFallback(request: AudioStreamRequest): ResolvedAudioStream {
+            val connectivityManager = requireNotNull(appContext.getSystemService(ConnectivityManager::class.java))
+            repeat(MAX_FALLBACK_PROBE_ATTEMPTS) { attempt ->
+                val playbackData =
+                    YTPlayerUtils.playerResponseForPlayback(
+                        videoId = request.mediaId,
+                        playlistId = request.playlistId,
+                        audioQuality = request.quality,
+                        connectivityManager = connectivityManager,
+                        preferredStreamClient = PlayerStreamClient.ANDROID_VR,
+                        networkMetered = request.networkMetered,
+                    ).getOrThrow()
+                val headers = buildAlignedStreamHeaders(playbackData.streamUrl, emptyMap())
+                val streamHttpUrl = playbackData.streamUrl.toHttpUrlOrNull()
+                if (streamHttpUrl != null) {
+                    val contentLength = playbackData.format.contentLength ?: 0L
+                    val status =
+                        probeStreamStatus(
+                            url = streamHttpUrl,
+                            byteRange = checkedStreamProbeRange(contentLength, probeSmallPrefix = true),
+                            requestHeaders = headers,
+                        )
+                    if (status in RETRYABLE_FALLBACK_STATUS_CODES) {
+                        val clientKey = StreamClientUtils.resolveRequestProfile(streamHttpUrl).clientKey
+                        Timber.tag(LOG_TAG).w(
+                            "Fallback stream client %s returned HTTP %d for %s (attempt %d/%d)",
+                            clientKey.ifEmpty { "UNKNOWN" },
+                            status,
+                            request.mediaId,
+                            attempt + 1,
+                            MAX_FALLBACK_PROBE_ATTEMPTS,
+                        )
+                        YTPlayerUtils.markStreamClientFailed(
+                            videoId = request.mediaId,
+                            clientKey = clientKey,
+                            httpStatusCode = status,
+                            authFingerprint = playbackData.authFingerprint,
+                        )
+                        YTPlayerUtils.invalidateCachedStreamUrls(request.mediaId)
+                        if (attempt + 1 >= MAX_FALLBACK_PROBE_ATTEMPTS) {
+                            throw YoutubeiException(
+                                kind = YoutubeiFailureKind.HTTP,
+                                message = "Fallback stream rejected with HTTP $status",
+                                httpStatus = status,
+                            )
+                        }
+                        return@repeat
+                    }
+                }
+                return playbackData.toFallbackResolvedStream(headers)
+            }
+            throw IllegalStateException("Fallback stream resolution exhausted all attempts for ${request.mediaId}")
+        }
+
+        private fun YTPlayerUtils.PlaybackData.toFallbackResolvedStream(
+            headers: Map<String, String>,
+        ): ResolvedAudioStream {
+            val rawMime = format.mimeType
+            val mimeType = rawMime.substringBefore(';').trim().ifEmpty { "audio/webm" }
+            val codecs = CODECS_REGEX.find(rawMime)?.groupValues?.getOrNull(1).orEmpty()
+            val now = System.currentTimeMillis()
+            val expiresAtMs = now + streamExpiresInSeconds.coerceAtLeast(1) * 1000L
+            return ResolvedAudioStream(
+                url = streamUrl,
+                requestHeaders = headers,
+                formatId = format.itag,
+                mimeType = mimeType,
+                codecs = codecs,
+                bitrate = format.bitrate,
+                sampleRate = format.audioSampleRate,
+                contentLength = format.contentLength ?: 0L,
+                expiresAtMs = expiresAtMs,
+                authFingerprint = authFingerprint,
+                source = StreamSource.INNERTUBE_FALLBACK,
+                runtimeVersion = "innertube-fallback",
+                title = videoDetails?.title,
+                durationSeconds = videoDetails?.lengthSeconds?.toIntOrNull(),
+                loudnessDb = format.loudnessDb ?: audioConfig?.loudnessDb,
+                perceptualLoudnessDb = audioConfig?.perceptualLoudnessDb,
+                playbackTrackingUrl = playbackTracking?.videostatsPlaybackUrl?.baseUrl,
             )
         }
 
@@ -371,6 +461,9 @@ class YoutubeiStreamRepository
             const val LOG_TAG = "YoutubeiResolver"
             const val STREAM_PROBE_TIMEOUT_SECONDS = 10L
             const val MAX_TOKEN_GENERATOR_ATTEMPTS = 3
+            const val MAX_FALLBACK_PROBE_ATTEMPTS = 4
+            val RETRYABLE_FALLBACK_STATUS_CODES = setOf(403, 404, 410)
+            val CODECS_REGEX = Regex("""codecs="([^"]+)"""")
             val AUTHENTICATED_STREAM_CLIENTS = setOf("WEB_CREATOR")
             val ANONYMOUS_STREAM_CLIENTS = setOf("MWEB", "VISIONOS")
             val CONTENT_CONFIRMATION_REASONS =
@@ -395,4 +488,29 @@ class YoutubeiStreamRepository
 internal enum class StreamResolutionPriority {
     FOREGROUND,
     BACKGROUND,
+}
+
+internal fun buildAlignedStreamHeaders(
+    streamUrl: String,
+    upstreamHeaders: Map<String, String>,
+): Map<String, String> {
+    val profile = StreamClientUtils.resolveRequestProfile(streamUrl)
+    return buildMap {
+        upstreamHeaders.forEach { (name, value) ->
+            if (
+                !name.equals("Origin", ignoreCase = true) &&
+                !name.equals("Referer", ignoreCase = true) &&
+                !name.equals("User-Agent", ignoreCase = true)
+            ) {
+                put(name, value)
+            }
+        }
+        val upstreamUserAgent =
+            upstreamHeaders.entries
+                .firstOrNull { (name, value) -> name.equals("User-Agent", ignoreCase = true) && value.isNotBlank() }
+                ?.value
+        put("User-Agent", upstreamUserAgent ?: profile.userAgent)
+        profile.origin?.let { put("Origin", it) }
+        profile.referer?.let { put("Referer", it) }
+    }
 }

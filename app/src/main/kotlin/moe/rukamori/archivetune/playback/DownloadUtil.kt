@@ -325,7 +325,9 @@ class DownloadUtil
                     ?.uri
                     ?.toString()
             val streamRejected = rejectedStreamUrl != null
-            rejectedStreamUrl?.let(resolveAudioStream::reportRejectedStream)
+            rejectedStreamUrl?.let { url ->
+                resolveAudioStream.markStreamRejected(mediaId, url, 403)
+            }
             resolveAudioStream.invalidate(mediaId, StreamPurpose.DOWNLOAD)
             if (streamRejected) {
                 resolveAudioStream.invalidateSession()

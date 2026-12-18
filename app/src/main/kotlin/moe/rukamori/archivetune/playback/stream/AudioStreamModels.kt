@@ -17,6 +17,7 @@ enum class StreamPurpose {
 
 enum class StreamSource {
     YOUTUBEI,
+    INNERTUBE_FALLBACK,
     MODULE,
 }
 

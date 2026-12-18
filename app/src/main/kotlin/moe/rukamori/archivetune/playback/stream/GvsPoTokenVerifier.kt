@@ -83,10 +83,7 @@ internal class GvsPoTokenVerifier(
         }
     }
 
-    private fun checkedByteRange(contentLength: Long): LongRange {
-        val firstByte = if (contentLength > UNCHECKED_PREFIX_BYTES) contentLength - 1L else UNCHECKED_PREFIX_BYTES
-        return firstByte..firstByte
-    }
+    private fun checkedByteRange(contentLength: Long): LongRange = checkedStreamProbeRange(contentLength)
 
     private fun HttpUrl.verifiedWith(
         candidate: TokenCandidate,
@@ -118,4 +115,17 @@ internal class GvsPoTokenVerifier(
         const val UNCHECKED_PREFIX_BYTES = 1_000_000L
         const val HTTP_FORBIDDEN = 403
     }
+}
+
+internal fun checkedStreamProbeRange(
+    contentLength: Long,
+    probeSmallPrefix: Boolean = false,
+): LongRange {
+    val firstByte =
+        when {
+            contentLength > 1_000_000L -> contentLength - 1L
+            probeSmallPrefix && contentLength > 0L -> 0L
+            else -> 1_000_000L
+        }
+    return firstByte..firstByte
 }

@@ -33,6 +33,7 @@ import moe.rukamori.archivetune.innertube.YouTube
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiException
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiFailureKind
 import moe.rukamori.archivetune.morideobfuscator.youtubei.YoutubeiNetworkConfiguration
+import moe.rukamori.archivetune.utils.StreamClientUtils
 import moe.rukamori.archivetune.utils.YTPlayerUtils
 import moe.rukamori.archivetune.utils.dataStore
 import moe.rukamori.archivetune.utils.potoken.BotGuardTokenGenerator
@@ -44,6 +45,7 @@ import java.net.ConnectException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.coroutineContext
@@ -99,6 +101,10 @@ class ResolveAudioStreamUseCase
         private val sessionResetMutex = Mutex()
         private val sessionResetRequired = AtomicBoolean(false)
         private val loginContextMutex = Mutex()
+        private val rejectedYoutubeiUntil = ConcurrentHashMap<String, Long>()
+        private val consecutiveYoutubeiRejections = AtomicInteger(0)
+        @Volatile private var lastYoutubeiRejectionMs = 0L
+        @Volatile private var youtubeiCooldownUntilMs = 0L
 
         suspend operator fun invoke(request: AudioStreamRequest): ResolvedAudioStream =
             resolve(request, ResolutionConsumer.PLAYBACK)
@@ -326,23 +332,86 @@ class ResolveAudioStreamUseCase
             cache.entries.removeIf { it.value.url == url }
         }
 
+        fun markStreamRejected(
+            mediaId: String,
+            url: String,
+            httpStatusCode: Int? = null,
+        ) {
+            val hadYoutubeiCached =
+                cache.entries.any { (key, stream) ->
+                    key.mediaId == mediaId && stream.source == StreamSource.YOUTUBEI
+                }
+            reportRejectedStream(url)
+            if (httpStatusCode == 403 || httpStatusCode == null) {
+                val clientKey = StreamClientUtils.resolveRequestProfile(url).clientKey
+                if (hadYoutubeiCached || clientKey.startsWith("MWEB") || clientKey.startsWith("WEB_CREATOR")) {
+                    recordYoutubeiMediaRejection(mediaId)
+                }
+            }
+        }
+
         fun reportRejectedStream(url: String) {
             val rejectedUrl = url.canonicalStreamUrl()
             val rejectedEntry =
                 cache.entries.firstOrNull { it.value.url.canonicalStreamUrl() == rejectedUrl } ?: return
             val rejected = rejectedEntry.value
+            val mediaId = rejectedEntry.key.mediaId
             synchronized(inFlightLock) {
                 cache.entries.removeIf { it.value.url.canonicalStreamUrl() == rejectedUrl }
+            }
+            if (rejected.source == StreamSource.INNERTUBE_FALLBACK) {
+                if (!YTPlayerUtils.isExpiredOrNearExpiredStreamUrl(url)) {
+                    val clientKey = StreamClientUtils.resolveRequestProfile(url).clientKey
+                    if (clientKey.isNotEmpty()) {
+                        YTPlayerUtils.markStreamClientFailed(mediaId, clientKey, 403, rejected.authFingerprint)
+                        YTPlayerUtils.invalidateCachedStreamUrls(mediaId)
+                    }
+                }
+                return
             }
             if (rejected.source != StreamSource.YOUTUBEI) return
             if (YTPlayerUtils.isExpiredOrNearExpiredStreamUrl(url)) return
             if (rejectedEntry.key.network != playbackNetworkConfiguration(context)) return
+            recordYoutubeiMediaRejection(mediaId)
             val rejectedBinding = rejected.gvsPoTokenBinding ?: return
             val rejectedGeneration = rejected.gvsPoTokenMinterGeneration ?: return
             youtubeiRepository.reportRejectedGvsPoToken(rejectedGeneration, rejectedBinding)
             synchronized(inFlightLock) {
                 cache.entries.removeIf { it.value.gvsPoTokenMinterGeneration == rejectedGeneration }
             }
+        }
+
+        private fun recordYoutubeiMediaRejection(mediaId: String) {
+            val now = System.currentTimeMillis()
+            rejectedYoutubeiUntil[mediaId] = now + YOUTUBEI_MEDIA_BACKOFF_MS
+            val previous = lastYoutubeiRejectionMs
+            lastYoutubeiRejectionMs = now
+            val count =
+                if (now - previous > YOUTUBEI_BURST_WINDOW_MS) {
+                    consecutiveYoutubeiRejections.set(1)
+                    1
+                } else {
+                    consecutiveYoutubeiRejections.incrementAndGet()
+                }
+            if (count >= YOUTUBEI_COOLDOWN_THRESHOLD) {
+                youtubeiCooldownUntilMs = now + YOUTUBEI_GLOBAL_COOLDOWN_MS
+            }
+        }
+
+        private fun shouldPreferFallback(mediaId: String): Boolean {
+            val now = System.currentTimeMillis()
+            val mediaUntil = rejectedYoutubeiUntil[mediaId]
+            if (mediaUntil != null) {
+                if (mediaUntil > now) return true
+                rejectedYoutubeiUntil.remove(mediaId, mediaUntil)
+            }
+            val cooldownUntil = youtubeiCooldownUntilMs
+            if (cooldownUntil > now) return true
+            if (cooldownUntil != 0L) {
+                youtubeiCooldownUntilMs = 0L
+                consecutiveYoutubeiRejections.set(0)
+            }
+            return false
         }
 
         fun invalidateSession() {
@@ -386,6 +455,48 @@ class ResolveAudioStreamUseCase
                     }
                 }
             }
+            if (shouldPreferFallback(request.mediaId)) {
+                Timber.tag(TAG).i(
+                    "Routing %s directly to multi-client fallback after recent stream rejection",
+                    request.mediaId,
+                )
+                return try {
+                    youtubeiRepository.resolveFallback(request)
+                } catch (fallbackFailure: Exception) {
+                    if (fallbackFailure is CancellationException) throw fallbackFailure
+                    try {
+                        resolvePrimaryYoutubei(request, priority)
+                    } catch (primaryFailure: Exception) {
+                        if (primaryFailure is CancellationException) throw primaryFailure
+                        fallbackFailure.addSuppressed(primaryFailure)
+                        throw fallbackFailure
+                    }
+                }
+            }
+            return try {
+                resolvePrimaryYoutubei(request, priority)
+            } catch (primaryFailure: Exception) {
+                if (primaryFailure is CancellationException) throw primaryFailure
+                if (!primaryFailure.shouldTriggerFallbackResolution()) throw primaryFailure
+                Timber.tag(TAG).w(
+                    primaryFailure,
+                    "Primary stream resolution failed for %s; falling back to multi-client Innertube",
+                    request.mediaId,
+                )
+                try {
+                    youtubeiRepository.resolveFallback(request)
+                } catch (fallbackFailure: Exception) {
+                    if (fallbackFailure is CancellationException) throw fallbackFailure
+                    primaryFailure.addSuppressed(fallbackFailure)
+                    throw primaryFailure
+                }
+            }
+        }
+
+        private suspend fun resolvePrimaryYoutubei(
+            request: AudioStreamRequest,
+            priority: StreamResolutionPriority,
+        ): ResolvedAudioStream {
             return try {
                 resolveWithAuth(request, priority)
             } catch (failure: Exception) {
@@ -413,6 +524,21 @@ class ResolveAudioStreamUseCase
                 }
             }
         }
+
+        private fun Throwable.shouldTriggerFallbackResolution(): Boolean =
+            when (this) {
+                is YTPlayerUtils.BotDetectionPlaybackException,
+                is YTPlayerUtils.BadStreamPlayerResponseException,
+                is YTPlayerUtils.InvalidPlaybackLoginContextException -> true
+                is YoutubeiException ->
+                    kind in setOf(
+                        YoutubeiFailureKind.PO_TOKEN,
+                        YoutubeiFailureKind.DECIPHER,
+                        YoutubeiFailureKind.NO_FORMAT,
+                        YoutubeiFailureKind.UNAVAILABLE,
+                    ) || (kind == YoutubeiFailureKind.HTTP && httpStatus in setOf(401, 403))
+                else -> false
+            }
 
         private suspend fun resolveWithAuth(
             request: AudioStreamRequest,
@@ -503,7 +629,7 @@ class ResolveAudioStreamUseCase
             resolved: ResolvedAudioStream,
         ) {
             putResolvedStream(key, resolved)
-            if (resolved.source == StreamSource.YOUTUBEI) {
+            if (resolved.source == StreamSource.YOUTUBEI || resolved.source == StreamSource.INNERTUBE_FALLBACK) {
                 val alternatePurpose =
                     when (key.purpose) {
                         StreamPurpose.PLAYBACK -> StreamPurpose.DOWNLOAD
@@ -554,5 +680,9 @@ class ResolveAudioStreamUseCase
             const val TAG = "AudioStreamResolver"
             const val STREAM_EXPIRY_SAFETY_MS = 60_000L
             const val MAX_CACHE_ENTRIES = 256
+            const val YOUTUBEI_MEDIA_BACKOFF_MS = 10 * 60 * 1000L
+            const val YOUTUBEI_BURST_WINDOW_MS = 60 * 1000L
+            const val YOUTUBEI_GLOBAL_COOLDOWN_MS = 2 * 60 * 1000L
+            const val YOUTUBEI_COOLDOWN_THRESHOLD = 2
         }
     }

@@ -1650,8 +1650,7 @@ object YTPlayerUtils {
             message.contains("invalid argument", ignoreCase = true)
     }
 
-    private fun Throwable.isForbiddenPlayerRequest(): Boolean =
-        (this as? ClientRequestException)?.response?.status == HttpStatusCode.Forbidden
+    private fun Throwable.isForbiddenPlayerRequest(): Boolean = this is ClientRequestException
 
     internal fun isBotDetectionError(reason: String): Boolean {
         val lower = reason.lowercase(Locale.US)
