@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ArchiveTune Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="nav-rail" aria-label="Main navigation">
+      <div class="brand-mark" title="ArchiveTune Desktop">
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 14a4 4 0 1 1 4-4 4 4 0 0 1-4 4zm0-5.5a1.5 1.5 0 1 0 1.5 1.5A1.5 1.5 0 0 0 12 10.5z"/></svg>
+        <span class="brand-name">ArchiveTune</span>
+      </div>
+
+      <nav class="rail-links">
+        <button type="button" class="rail-btn is-active" data-view="home">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 10.5V21h6v-6h6v6h6V10.5L12 3z"/></svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>
+          <span>Search</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="library">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-3 9h-2.5v4.5a2 2 0 1 1-1.5-1.93V7h4v4z"/></svg>
+          <span>Library</span>
+        </button>
+        <button type="button" class="rail-btn" data-view="downloads">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20h14v-2H5v2zm7-16v8.17l3.59-3.58L17 10l-5 5-5-5 1.41-1.41L11 12.17V4h1z"/></svg>
+          <span>Downloads</span>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button type="button" class="rail-btn" data-view="settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94a7.49 7.49 0 0 0 .05-.94 7.49 7.49 0 0 0-.05-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.2 7.2 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.58.23-1.13.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.03.31-.05.62-.05.94s.02.63.05.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32a.5.5 0 0 0 .6.22l2.39-.96c.5.39 1.04.71 1.62.94l.36 2.54a.48.48 0 0 0 .48.41h3.84a.48.48 0 0 0 .48-.41l.36-2.54c.58-.23 1.13-.55 1.62-.94l2.39.96a.5.5 0 0 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </aside>
+
+    <main id="mainContent" class="main-content" tabindex="-1"></main>
+
+    <footer id="miniPlayer" class="mini-player is-empty" aria-label="Playback bar">
+      <button type="button" id="miniMetaBtn" class="mini-meta" title="Open Now Playing">
+        <img id="miniThumb" class="mini-thumb" alt="" />
+        <div class="mini-text">
+          <span id="miniTitle" class="mini-title">No track playing</span>
+          <span id="miniArtist" class="mini-artist">Pick something from Home or Search</span>
+        </div>
+      </button>
+
+      <div class="mini-center">
+        <div class="mini-controls">
+          <button type="button" id="miniPrevBtn" class="icon-btn" title="Previous (Left)">
+            <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+          </button>
+          <button type="button" id="miniPlayBtn" class="play-fab" title="Play / Pause (Space)">
+            <svg id="miniPlayIcon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          </button>
+          <button type="button" id="miniNextBtn" class="icon-btn" title="Next (Right)">
+            <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6z"/></svg>
+          </button>
+        </div>
+
+        <div class="wavy-row">
+          <span id="miniElapsed" class="time-label">0:00</span>
+          <div id="miniWavyTrack" class="wavy-slider" role="slider" tabindex="0" aria-label="Seek audio" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <svg class="wavy-svg" viewBox="0 0 400 18" preserveAspectRatio="none" aria-hidden="true">
+              <path class="wavy-bg" d="M 0 9 L 400 9" />
+              <path id="miniWavyPath" class="wavy-fg" d="M 0 9 L 0 9" />
+            </svg>
+            <span id="miniWavyThumb" class="wavy-thumb"></span>
+          </div>
+          <span id="miniDuration" class="time-label">0:00</span>
+        </div>
+      </div>
+
+      <div class="mini-actions">
+        <button type="button" id="miniLikeBtn" class="icon-btn" title="Like (L)">
+          <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        </button>
+        <button type="button" id="miniLyricsBtn" class="icon-btn" title="Synced Lyrics">
+          <svg viewBox="0 0 24 24"><path d="M14 4H4v2h10V4zm0 4H4v2h10V8zM4 14h6v-2H4v2zm14.5-6v7.56A2.5 2.5 0 1 0 20 17.83V10h3V8h-4.5z"/></svg>
+        </button>
+        <button type="button" id="miniQueueBtn" class="icon-btn" title="Up Next Queue (Q)">
+          <svg viewBox="0 0 24 24"><path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/></svg>
+        </button>
+        <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.02" value="0.9" aria-label="Volume" />
+        <button type="button" id="miniExpandBtn" class="icon-btn" title="Expand Now Playing">
+          <svg viewBox="0 0 24 24"><path d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z"/></svg>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Expanded Landscape Now Playing Overlay -->
+  <section id="nowPlayingOverlay" class="now-playing hidden" aria-label="Now Playing" aria-hidden="true">
+    <div class="np-backdrop"></div>
+    <header class="np-topbar">
+      <button type="button" id="npCloseBtn" class="pill-btn" title="Close (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>
+        <span>Now Playing</span>
+      </button>
+      <div class="np-top-badges">
+        <span id="sleepTimerBadge" class="chip-badge hidden"></span>
+        <button type="button" id="npDownloadBtn" class="pill-btn">Download</button>
+        <button type="button" id="npAddPlBtn" class="pill-btn">Add to Playlist</button>
+      </div>
+    </header>
+
+    <div class="np-landscape">
+      <div class="np-left">
+        <div class="np-art-wrap">
+          <img id="npArt" class="np-art" alt="" />
+        </div>
+        <div class="np-meta">
+          <div class="np-meta-text">
+            <h1 id="npTitle" class="np-title">Nothing playing</h1>
+            <p id="npArtist" class="np-artist">—</p>
+          </div>
+          <button type="button" id="npLikeBtn" class="icon-btn large" title="Like (L)">
+            <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+          </button>
+        </div>
+
+        <div class="wavy-row np-wavy">
+          <span id="npElapsed" class="time-label">0:00</span>
+          <div id="npWavyTrack" class="wavy-slider" role="slider" tabindex="0" aria-label="Seek track" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <svg class="wavy-svg" viewBox="0 0 400 22" preserveAspectRatio="none" aria-hidden="true">
+              <path class="wavy-bg" d="M 0 11 L 400 11" />
+              <path id="npWavyPath" class="wavy-fg" d="M 0 11 L 0 11" />
+            </svg>
+            <span id="npWavyThumb" class="wavy-thumb"></span>
+          </div>
+          <span id="npDuration" class="time-label">0:00</span>
+        </div>
+
+        <div class="np-controls">
+          <button type="button" id="npShuffleBtn" class="icon-btn" title="Shuffle">
+            <svg viewBox="0 0 24 24"><path d="M10.59 9.17 5.41 4 4 5.41l5.17 5.17 1.42-1.41zM14.5 4l2.04 2.04L4 18.59 5.41 20 17.96 7.46 20 9.5V4h-5.5zm.33 9.41-1.41 1.41 3.13 3.13L14.5 20H20v-5.5l-2.04 2.04-3.13-3.13z"/></svg>
+          </button>
+          <button type="button" id="npPrevBtn" class="icon-btn large" title="Previous">
+            <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+          </button>
+          <button type="button" id="npPlayBtn" class="play-fab large" title="Play / Pause">
+            <svg id="npPlayIcon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+          </button>
+          <button type="button" id="npNextBtn" class="icon-btn large" title="Next">
+            <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6z"/></svg>
+          </button>
+          <button type="button" id="npRepeatBtn" class="icon-btn" title="Repeat mode">
+            <svg viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="np-right">
+        <div class="np-tabs" role="tablist">
+          <button type="button" id="tabQueueBtn" class="np-tab is-active" role="tab" aria-selected="true">Up Next</button>
+          <button type="button" id="tabLyricsBtn" class="np-tab" role="tab" aria-selected="false">Lyrics</button>
+        </div>
+        <div id="npQueuePanel" class="np-panel"></div>
+        <div id="npLyricsPanel" class="np-panel hidden"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Playlist Picker Modal -->
+  <div id="playlistModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="plModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="plModalTitle">Add to Playlist</h2>
+        <button type="button" id="plModalClose" class="icon-btn" aria-label="Close modal">✕</button>
+      </div>
+      <div id="plModalList" class="modal-list"></div>
+      <form id="plQuickCreateForm" class="modal-create">
+        <input id="plQuickName" type="text" aria-label="New playlist name" placeholder="New playlist name..." required />
+        <button type="submit" class="accent-btn">Create</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <audio id="audioEl" preload="auto" crossorigin="anonymous"></audio>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
