@@ -39,12 +39,13 @@ jobs:
             exit 1
           fi
 
-          VERSION="$(grep -m1 -oP '^version\s*=\s*"\K[^"]+' desktop/Cargo.toml || true)"
-          if [ -z "$VERSION" ]; then
+          RAW_VERSION="$(grep -m1 -oP '^version\s*=\s*"\K[^"]+' desktop/Cargo.toml || true)"
+          if [ -z "$RAW_VERSION" ]; then
             echo "Error: Could not parse version from desktop/Cargo.toml"
             exit 1
           fi
 
+          VERSION="${RAW_VERSION%.0}"
           TAG="desktop-v${VERSION}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

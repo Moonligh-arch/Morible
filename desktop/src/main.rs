@@ -6,6 +6,7 @@ mod db;
 mod download;
 mod innertube;
 mod lyrics;
+mod mp4_defrag;
 mod stream;
 mod theme;
 mod ui;

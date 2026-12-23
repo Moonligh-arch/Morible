@@ -82,6 +82,14 @@ pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+pub fn display_version(raw: &str) -> String {
+    match parse_version(raw) {
+        Some((maj, min, 0)) => format!("{}.{}", maj, min),
+        Some((maj, min, pat)) => format!("{}.{}.{}", maj, min, pat),
+        None => raw.trim().to_string(),
+    }
+}
+
 pub fn is_newer(remote: &str, current: &str) -> bool {
     match (parse_version(remote), parse_version(current)) {
         (Some(r), Some(c)) => r > c,
@@ -178,7 +186,7 @@ fn parse_releases_atom(xml: &str) -> Vec<AtomEntry> {
         let Some(ver_tuple) = parse_version(&raw_tag) else {
             continue;
         };
-        let version = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
+        let version = display_version(&raw_tag);
         let title = extract_xml_tag(block, "title");
         let updated = extract_xml_tag(block, "updated");
         let html_url = if href.starts_with("https://") || href.starts_with("http://") {
@@ -234,25 +242,35 @@ async fn check_via_atom_feed(http: &reqwest::Client) -> Result<UpdateCheckResult
     };
 
     if is_newer(&best.version, CURRENT_VERSION) {
-        let candidate_name = format!("Morible-Desktop-v{}-windows-x64.exe", best.version);
-        let candidate_url = format!(
-            "https://github.com/{}/{}/releases/download/{}/{}",
-            REPO_OWNER, REPO_NAME, best.tag, candidate_name
-        );
+        let mut candidates = vec![format!("Morible-Desktop-v{}-windows-x64.exe", best.version)];
+        if best.ver_tuple.2 == 0 {
+            candidates.push(format!(
+                "Morible-Desktop-v{}.{}.0-windows-x64.exe",
+                best.ver_tuple.0, best.ver_tuple.1
+            ));
+        }
 
-        let (download_url, asset_name, asset_size) = match http
-            .head(&candidate_url)
-            .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(head) if head.status().is_success() => {
-                let sz = head.content_length().unwrap_or(0);
-                (Some(candidate_url), Some(candidate_name), sz)
+        let mut found: (Option<String>, Option<String>, u64) = (None, None, 0);
+        for candidate_name in candidates {
+            let candidate_url = format!(
+                "https://github.com/{}/{}/releases/download/{}/{}",
+                REPO_OWNER, REPO_NAME, best.tag, candidate_name
+            );
+            if let Ok(head) = http
+                .head(&candidate_url)
+                .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                if head.status().is_success() {
+                    let sz = head.content_length().unwrap_or(0);
+                    found = (Some(candidate_url), Some(candidate_name), sz);
+                    break;
+                }
             }
-            _ => (None, None, 0),
-        };
+        }
+        let (download_url, asset_name, asset_size) = found;
 
         Ok(UpdateCheckResult::UpdateAvailable(ReleaseInfo {
             tag: best.tag,
@@ -267,7 +285,7 @@ async fn check_via_atom_feed(http: &reqwest::Client) -> Result<UpdateCheckResult
         }))
     } else {
         Ok(UpdateCheckResult::UpToDate {
-            current: CURRENT_VERSION.to_string(),
+            current: display_version(CURRENT_VERSION),
             latest: Some(best.version),
         })
     }
@@ -318,7 +336,10 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
         let Some(ver_tuple) = parsed else {
             continue;
         };
-        let ver_str = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
+        let ver_str = display_version(&format!(
+            "{}.{}.{}",
+            ver_tuple.0, ver_tuple.1, ver_tuple.2
+        ));
         let replace = match &best {
             None => true,
             Some((best_ver, _, _)) => ver_tuple > *best_ver,
@@ -352,7 +373,7 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
         Ok(UpdateCheckResult::UpdateAvailable(info))
     } else {
         Ok(UpdateCheckResult::UpToDate {
-            current: CURRENT_VERSION.to_string(),
+            current: display_version(CURRENT_VERSION),
             latest: Some(best_ver),
         })
     }
@@ -554,9 +575,12 @@ mod tests {
     fn is_newer_compares_semver_correctly() {
         assert!(is_newer("desktop-v0.2.1", "0.2.0"));
         assert!(is_newer("v0.3.0", "0.2.9"));
+        assert!(is_newer("1.2", "1.1.0"));
         assert!(is_newer("1.0.0", "0.9.9"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.1.9", "0.2.0"));
+        assert_eq!(display_version("1.2.0"), "1.2");
+        assert_eq!(display_version("desktop-v0.2.2"), "0.2.2");
     }
 
     #[test]

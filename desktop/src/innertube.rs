@@ -255,7 +255,11 @@ impl InnerTubeClient {
             let (artist_name, tracks) = res;
             let items: Vec<HomeItem> = tracks
                 .into_iter()
-                .filter(|t| !t.thumbnail.is_empty() && !disliked.contains(&t.video_id))
+                .filter(|t| {
+                    !t.thumbnail.is_empty()
+                        && !disliked.contains(&t.video_id)
+                        && !seen_quick.contains(&t.video_id)
+                })
                 .take(12)
                 .map(HomeItem::Track)
                 .collect();
@@ -288,25 +292,58 @@ impl InnerTubeClient {
             .await
             .unwrap_or_default();
 
-        if candidates.iter().all(|t| exclude_ids.contains(&t.video_id)) {
-            if let Some(artist) = taste.top_artists.first() {
+        let seed_num = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+
+        // Rotate across taste artists so queue recommendations evolve beyond dashboard songs.
+        if !taste.top_artists.is_empty() {
+            let n_art = taste.top_artists.len();
+            let idx = (seed_num as usize / 3) % n_art;
+            if let Some(artist) = taste.top_artists.get(idx) {
                 if let Ok(sr) = self.search(&artist.name, "songs", cookie).await {
                     candidates.extend(sr.tracks);
+                }
+            }
+            let fresh_count = candidates
+                .iter()
+                .filter(|t| !exclude_ids.contains(&t.video_id))
+                .count();
+            if fresh_count < 12 && n_art > 1 {
+                let idx2 = (idx + 1) % n_art;
+                if let Some(artist2) = taste.top_artists.get(idx2) {
+                    if let Ok(sr) = self.search(&artist2.name, "songs", cookie).await {
+                        candidates.extend(sr.tracks);
+                    }
                 }
             }
         }
 
         let mut seen = exclude_ids.clone();
-        let out: Vec<TrackItem> = candidates
+        let mut filtered: Vec<TrackItem> = candidates
             .into_iter()
             .filter(|t| seen.insert(t.video_id.clone()))
             .map(|mut t| {
                 t.is_autoplay = true;
                 t
             })
-            .take(10)
             .collect();
-        Ok(out)
+
+        // Keep top radio match first if present, lightly shuffle the rest for variety.
+        if filtered.len() > 3 {
+            let mut rng = seed_num | 1;
+            for i in (2..filtered.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = 1 + (rng as usize % i);
+                filtered.swap(i, j);
+            }
+        }
+
+        filtered.truncate(15);
+        Ok(filtered)
     }
 
     pub async fn search(
@@ -398,18 +435,34 @@ impl InnerTubeClient {
         playlist_id: Option<&str>,
         cookie: Option<&str>,
     ) -> Result<Vec<TrackItem>, String> {
-        let mut body = json!({
+        let radio_id = playlist_id
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("RDAMVM{video_id}"));
+        let body = json!({
             "videoId": video_id,
+            "playlistId": radio_id,
             "enablePersistentPlaylistPanel": true,
-            "isAudioOnly": true,
         });
-        if let Some(pid) = playlist_id.filter(|s| !s.trim().is_empty()) {
-            body["playlistId"] = json!(pid);
-        }
         let json = self.post_web_remix("next", body, cookie).await?;
         let mut tracks = Vec::new();
         collect_panel_tracks(&json, &mut tracks);
         Ok(tracks)
+    }
+
+    /// Look up an official music video (`counterpart` OMV/UGC) for an Art Track (`ATV`).
+    /// Returns `None` when the track has no official video counterpart on YouTube Music.
+    pub async fn get_official_video_counterpart(
+        &self,
+        video_id: &str,
+        cookie: Option<&str>,
+    ) -> Option<String> {
+        let body = json!({
+            "videoId": video_id,
+            "enablePersistentPlaylistPanel": true,
+        });
+        let json = self.post_web_remix("next", body, cookie).await.ok()?;
+        extract_official_counterpart(&json, video_id)
     }
 }
 
@@ -991,45 +1044,128 @@ fn collect_collection_tracks(val: &Value, fallback_thumb: &str, out: &mut Vec<Tr
     }
 }
 
+fn parse_panel_video_renderer(r: &Value) -> Option<TrackItem> {
+    let video_id = r
+        .get("videoId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let title = runs_text(r.get("title"));
+    if video_id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let byline = runs_text(r.get("longBylineText").or_else(|| r.get("shortBylineText")));
+    let parts: Vec<&str> = byline.split('•').map(str::trim).collect();
+    let artist = parts.first().copied().unwrap_or("Unknown Artist").to_string();
+    let album = parts.get(1).copied().unwrap_or("").to_string();
+    let duration_text = runs_text(r.get("lengthText"));
+    let duration_secs = parse_duration_secs(&duration_text);
+    let thumbnail = best_thumbnail(r.get("thumbnail"));
+    let mv_type = r
+        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
+        || mv_type == "MUSIC_VIDEO_TYPE_UGC"
+        || byline.to_ascii_lowercase().contains("views");
+    Some(TrackItem {
+        video_id,
+        title,
+        artist,
+        artist_id: None,
+        album,
+        album_id: None,
+        thumbnail,
+        duration_secs,
+        duration_text,
+        is_video,
+        is_autoplay: false,
+    })
+}
+
+fn find_non_atv_counterpart_id(wrapper: &Value, primary_vid: &str) -> Option<String> {
+    let arr = wrapper.get("counterpart")?.as_array()?;
+    for c in arr {
+        let Some(r) = c
+            .get("counterpartRenderer")
+            .and_then(|cr| cr.get("playlistPanelVideoRenderer"))
+        else {
+            continue;
+        };
+        let vid = r.get("videoId").and_then(Value::as_str).unwrap_or("").trim();
+        if vid.is_empty() || vid == primary_vid {
+            continue;
+        }
+        let mv_type = r
+            .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if mv_type != "MUSIC_VIDEO_TYPE_ATV" {
+            return Some(vid.to_string());
+        }
+    }
+    None
+}
+
+fn extract_official_counterpart(val: &Value, target_video_id: &str) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                if let Some(primary) = wrapper
+                    .get("primaryRenderer")
+                    .and_then(|p| p.get("playlistPanelVideoRenderer"))
+                {
+                    let pvid = primary
+                        .get("videoId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if pvid == target_video_id {
+                        if let Some(cp) = find_non_atv_counterpart_id(wrapper, pvid) {
+                            return Some(cp);
+                        }
+                    }
+                }
+                return None;
+            }
+            for child in map.values() {
+                if let Some(cp) = extract_official_counterpart(child, target_video_id) {
+                    return Some(cp);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                if let Some(cp) = extract_official_counterpart(child, target_video_id) {
+                    return Some(cp);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
     match val {
         Value::Object(map) => {
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                if let Some(primary) = wrapper
+                    .get("primaryRenderer")
+                    .and_then(|p| p.get("playlistPanelVideoRenderer"))
+                {
+                    if let Some(mut track) = parse_panel_video_renderer(primary) {
+                        if find_non_atv_counterpart_id(wrapper, &track.video_id).is_some() {
+                            track.is_video = true;
+                        }
+                        out.push(track);
+                    }
+                }
+                return;
+            }
             if let Some(r) = map.get("playlistPanelVideoRenderer") {
-                let video_id = r
-                    .get("videoId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let title = runs_text(r.get("title"));
-                if !video_id.is_empty() && !title.is_empty() {
-                    let byline =
-                        runs_text(r.get("longBylineText").or_else(|| r.get("shortBylineText")));
-                    let parts: Vec<&str> = byline.split('•').map(str::trim).collect();
-                    let artist = parts.first().copied().unwrap_or("Unknown Artist").to_string();
-                    let album = parts.get(1).copied().unwrap_or("").to_string();
-                    let duration_text = runs_text(r.get("lengthText"));
-                    let duration_secs = parse_duration_secs(&duration_text);
-                    let thumbnail = best_thumbnail(r.get("thumbnail"));
-                    let mv_type = r
-                        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
-                        || mv_type == "MUSIC_VIDEO_TYPE_UGC"
-                        || byline.to_ascii_lowercase().contains("views");
-                    out.push(TrackItem {
-                        video_id,
-                        title,
-                        artist,
-                        artist_id: None,
-                        album,
-                        album_id: None,
-                        thumbnail,
-                        duration_secs,
-                        duration_text,
-                        is_video,
-                        is_autoplay: false,
-                    });
+                if let Some(track) = parse_panel_video_renderer(r) {
+                    out.push(track);
                 }
                 return;
             }
@@ -1049,6 +1185,67 @@ fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_counterpart_finds_omv_from_wrapper_json() {
+        let sample = json!({
+            "contents": {
+                "playlistPanelRenderer": {
+                    "contents": [
+                        {
+                            "playlistPanelVideoWrapperRenderer": {
+                                "primaryRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "atv_song_123",
+                                        "title": {"runs": [{"text": "Sample Song"}]},
+                                        "longBylineText": {"runs": [{"text": "Artist • Album"}]},
+                                        "lengthText": {"runs": [{"text": "3:45"}]},
+                                        "navigationEndpoint": {
+                                            "watchEndpoint": {
+                                                "watchEndpointMusicSupportedConfigs": {
+                                                    "watchEndpointMusicConfig": {
+                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                "counterpart": [
+                                    {
+                                        "counterpartRenderer": {
+                                            "playlistPanelVideoRenderer": {
+                                                "videoId": "omv_video_999",
+                                                "title": {"runs": [{"text": "Sample Song MV"}]},
+                                                "navigationEndpoint": {
+                                                    "watchEndpoint": {
+                                                        "watchEndpointMusicSupportedConfigs": {
+                                                            "watchEndpointMusicConfig": {
+                                                                "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let cp = extract_official_counterpart(&sample, "atv_song_123");
+        assert_eq!(cp.as_deref(), Some("omv_video_999"));
+
+        let mut panel_tracks = Vec::new();
+        collect_panel_tracks(&sample, &mut panel_tracks);
+        assert_eq!(panel_tracks.len(), 1);
+        assert_eq!(panel_tracks[0].video_id, "atv_song_123");
+        assert!(panel_tracks[0].is_video);
+    }
 
     #[tokio::test]
     async fn live_innertube_home_and_search_return_items() {

@@ -103,8 +103,18 @@ impl StreamResolver {
         self.resolve_kind(video_id, q, false).await
     }
 
+    pub async fn resolve_video_with_quality(
+        &self,
+        video_id: &str,
+        max_height: u64,
+    ) -> Result<ResolvedStream, String> {
+        let tag = format!("video_{}", max_height);
+        self.resolve_kind(video_id, &tag, true).await
+    }
+
+    #[allow(dead_code)]
     pub async fn resolve_video(&self, video_id: &str) -> Result<ResolvedStream, String> {
-        self.resolve_kind(video_id, "video", true).await
+        self.resolve_video_with_quality(video_id, 480).await
     }
 
     pub fn invalidate(&self, video_id: &str) {
@@ -117,6 +127,7 @@ impl StreamResolver {
         &self,
         video_id: &str,
         quality: &str,
+        max_video_height: u64,
     ) -> Result<(ResolvedStream, Option<ResolvedStream>), String> {
         let q_tag = if quality.eq_ignore_ascii_case("low") {
             "low"
@@ -127,7 +138,9 @@ impl StreamResolver {
         if !audio.has_video {
             return Err("Track has no native MP4 video".into());
         }
-        let vs = self.resolve_video(video_id).await?;
+        let vs = self
+            .resolve_video_with_quality(video_id, max_video_height)
+            .await?;
         if vs.has_audio {
             Ok((vs, None))
         } else {
@@ -393,14 +406,23 @@ impl StreamResolver {
             .pointer("/videoDetails/musicVideoType")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let is_art_track = mv_type == "MUSIC_VIDEO_TYPE_ATV";
-        let has_video = !is_art_track && pick_best_video_format(&payload).is_some();
+        let author = payload
+            .pointer("/videoDetails/author")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let max_video_height = quality
+            .strip_prefix("video_")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(480);
+        let is_art_track =
+            mv_type == "MUSIC_VIDEO_TYPE_ATV" || author.trim_end().ends_with(" - Topic");
+        let has_video = !is_art_track && pick_best_video_format(&payload, max_video_height).is_some();
 
         let format = if want_video {
             if is_art_track {
                 return Err("track is audio-only art track".into());
             }
-            pick_best_video_format(&payload)
+            pick_best_video_format(&payload, max_video_height)
                 .ok_or_else(|| "no direct MP4 video format URL".to_string())?
         } else {
             pick_best_audio_format(&payload, quality)
@@ -521,7 +543,7 @@ fn pick_best_audio_format(payload: &Value, quality: &str) -> Option<SelectedForm
         .collect();
 
     if candidates.is_empty() {
-        return pick_best_video_format(payload);
+        return pick_best_video_format(payload, 480);
     }
 
     if quality == "low" {
@@ -533,7 +555,24 @@ fn pick_best_audio_format(payload: &Value, quality: &str) -> Option<SelectedForm
     candidates.into_iter().next()
 }
 
-fn pick_best_video_format(payload: &Value) -> Option<SelectedFormat> {
+pub fn parse_video_max_height(video_quality: &str, low_ram: bool) -> u64 {
+    match video_quality.trim().to_ascii_lowercase().as_str() {
+        "144" | "144p" => 144,
+        "240" | "240p" => 240,
+        "360" | "360p" => 360,
+        "480" | "480p" => 480,
+        "720" | "720p" => 720,
+        _ => {
+            if low_ram {
+                360
+            } else {
+                480
+            }
+        }
+    }
+}
+
+fn pick_best_video_format(payload: &Value, max_height: u64) -> Option<SelectedFormat> {
     let regular = payload
         .pointer("/streamingData/formats")
         .and_then(Value::as_array)
@@ -570,9 +609,26 @@ fn pick_best_video_format(payload: &Value) -> Option<SelectedFormat> {
         })
         .collect();
 
-    if !muxed.is_empty() {
-        muxed.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.bitrate.cmp(&a.bitrate)));
-        return muxed.into_iter().next();
+    muxed.sort_by(|a, b| {
+        let within_a = a.height > 0 && a.height <= max_height;
+        let within_b = b.height > 0 && b.height <= max_height;
+        (within_b, b.height, b.bitrate).cmp(&(within_a, a.height, a.bitrate))
+    });
+
+    // If capped at 360p and a muxed MP4 matches directly, use the fast single-file muxed stream.
+    if max_height == 360 {
+        if let Some(best_m) = muxed.iter().find(|f| f.height > 0 && f.height <= 360) {
+            return Some(SelectedFormat {
+                url: best_m.url.clone(),
+                mime_type: best_m.mime_type.clone(),
+                bitrate: best_m.bitrate,
+                itag: best_m.itag,
+                content_length: best_m.content_length,
+                height: best_m.height,
+                has_audio: best_m.has_audio,
+                is_avc1: best_m.is_avc1,
+            });
+        }
     }
 
     let adaptive = payload
@@ -612,18 +668,18 @@ fn pick_best_video_format(payload: &Value) -> Option<SelectedFormat> {
         .collect();
 
     if adaptive_vids.is_empty() {
-        return None;
+        return muxed.into_iter().next();
     }
 
     adaptive_vids.sort_by(|a, b| {
         let rank = |f: &SelectedFormat| {
-            let le_720 = f.height <= 720;
-            let h_score = if le_720 {
+            let le_cap = f.height > 0 && f.height <= max_height;
+            let h_score = if le_cap {
                 f.height
             } else {
                 10_000u64.saturating_sub(f.height)
             };
-            (f.is_avc1, le_720, h_score, f.bitrate)
+            (f.is_avc1, le_cap, h_score, f.bitrate)
         };
         rank(b).cmp(&rank(a))
     });
@@ -645,6 +701,27 @@ fn resolve_expiry_ms(stream_url: &str, api_expire: Option<u64>) -> u64 {
 mod tests {
     use super::*;
     use crate::innertube::InnerTubeClient;
+
+    #[test]
+    fn pick_best_video_format_respects_144_360_480_720_caps() {
+        let payload = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType": "video/mp4; codecs=\"avc1.4d400c\"", "url": "https://x/144", "height": 144, "bitrate": 120000, "itag": 160},
+                    {"mimeType": "video/mp4; codecs=\"avc1.4d401e\"", "url": "https://x/360", "height": 360, "bitrate": 500000, "itag": 134},
+                    {"mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "url": "https://x/480", "height": 480, "bitrate": 900000, "itag": 135},
+                    {"mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "url": "https://x/720", "height": 720, "bitrate": 1800000, "itag": 136}
+                ]
+            }
+        });
+        assert_eq!(pick_best_video_format(&payload, 144).unwrap().height, 144);
+        assert_eq!(pick_best_video_format(&payload, 360).unwrap().height, 360);
+        assert_eq!(pick_best_video_format(&payload, 480).unwrap().height, 480);
+        assert_eq!(pick_best_video_format(&payload, 720).unwrap().height, 720);
+        assert_eq!(parse_video_max_height("auto", false), 480);
+        assert_eq!(parse_video_max_height("auto", true), 360);
+        assert_eq!(parse_video_max_height("144", false), 144);
+    }
 
     #[tokio::test]
     async fn live_anti_403_stream_resolution_succeeds() {

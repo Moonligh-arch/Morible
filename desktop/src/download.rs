@@ -447,6 +447,15 @@ pub fn prune_stream_cache(keep_files: &[&Path]) {
             if keep_files.iter().any(|k| *k == p.as_path()) || !p.is_file() {
                 return None;
             }
+            // Keep `<stem>.flat.mp4` companion files if `<stem>.mp4` is kept.
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if let Some(stem) = name.strip_suffix(".flat.mp4") {
+                    let orig = p.with_file_name(format!("{stem}.mp4"));
+                    if keep_files.iter().any(|k| *k == orig.as_path()) {
+                        return None;
+                    }
+                }
+            }
             let modified = e.metadata().ok()?.modified().ok()?;
             Some((p, modified))
         })
