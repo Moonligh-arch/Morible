@@ -1,7 +1,8 @@
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use std::f32::consts::PI;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -402,10 +403,53 @@ impl Source for SymphoniaFileSource {
     }
 }
 
+fn default_output_device_name() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn open_output_for(
+    preferred: Option<&str>,
+) -> Result<(OutputStream, OutputStreamHandle, Option<String>), String> {
+    let host = rodio::cpal::default_host();
+
+    if let Some(target) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(devs) = host.output_devices() {
+            for dev in devs {
+                if dev.name().ok().as_deref() == Some(target) {
+                    if let Ok((stream, handle)) = OutputStream::try_from_device(&dev) {
+                        return Ok((stream, handle, Some(target.to_string())));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dev) = host.default_output_device() {
+        let name = dev
+            .name()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok((stream, handle)) = OutputStream::try_from_device(&dev) {
+            return Ok((stream, handle, name));
+        }
+    }
+
+    let (stream, handle) =
+        OutputStream::try_default().map_err(|e| format!("Audio output init failed: {}", e))?;
+    Ok((stream, handle, default_output_device_name()))
+}
+
 pub struct AudioEngine {
-    _stream: OutputStream,
-    stream_handle: OutputStreamHandle,
+    output: Mutex<Option<(OutputStream, OutputStreamHandle)>>,
+    active_device: Mutex<Option<String>>,
+    preferred_device: Mutex<Option<String>>,
     sink: Mutex<Option<Sink>>,
+    current_file: Mutex<Option<PathBuf>>,
     gains: Arc<[AtomicI32; 5]>,
     volume: Mutex<f32>,
     duration: Mutex<Option<Duration>>,
@@ -414,12 +458,16 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Result<Self, String> {
-        let (stream, stream_handle) =
-            OutputStream::try_default().map_err(|e| format!("Audio output init failed: {}", e))?;
+        let (output_pair, active_name) = match open_output_for(None) {
+            Ok((stream, handle, name)) => (Some((stream, handle)), name),
+            Err(_) => (None, None),
+        };
         Ok(Self {
-            _stream: stream,
-            stream_handle,
+            output: Mutex::new(output_pair),
+            active_device: Mutex::new(active_name),
+            preferred_device: Mutex::new(None),
             sink: Mutex::new(None),
+            current_file: Mutex::new(None),
             gains: Arc::new([
                 AtomicI32::new(0),
                 AtomicI32::new(0),
@@ -431,6 +479,155 @@ impl AudioEngine {
             duration: Mutex::new(None),
             has_track: Mutex::new(false),
         })
+    }
+
+    pub fn list_output_devices() -> Vec<String> {
+        let host = rodio::cpal::default_host();
+        let Ok(devs) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for dev in devs {
+            if let Ok(name) = dev.name() {
+                let clean = name.trim().to_string();
+                if !clean.is_empty() && !names.contains(&clean) {
+                    names.push(clean);
+                }
+            }
+        }
+        names
+    }
+
+    pub fn active_device_name(&self) -> Option<String> {
+        self.active_device.lock().ok().and_then(|d| d.clone())
+    }
+
+    pub fn preferred_device_name(&self) -> Option<String> {
+        self.preferred_device.lock().ok().and_then(|d| d.clone())
+    }
+
+    pub fn set_preferred_device(&self, name: Option<String>) -> Result<Option<String>, String> {
+        let clean = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut p) = self.preferred_device.lock() {
+            *p = clean.clone();
+        }
+        self.rebind_output(clean.as_deref())
+    }
+
+    pub fn check_and_sync_device(&self) -> Option<String> {
+        let preferred = self.preferred_device_name();
+        let available = Self::list_output_devices();
+        let target = if let Some(ref pref) = preferred {
+            if available.iter().any(|d| d == pref) {
+                Some(pref.clone())
+            } else {
+                default_output_device_name()
+            }
+        } else {
+            default_output_device_name()
+        };
+
+        let active = self.active_device_name();
+        let has_output = self
+            .output
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+
+        if has_output && target == active {
+            return None;
+        }
+
+        if target.is_none() && !has_output {
+            return None;
+        }
+
+        match self.rebind_output(preferred.as_deref()) {
+            Ok(new_name) => {
+                if has_output && new_name == active {
+                    None
+                } else {
+                    Some(new_name.unwrap_or_else(|| "System Default".into()))
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn rebind_output(&self, preferred: Option<&str>) -> Result<Option<String>, String> {
+        let was_playing = self.is_playing();
+        let had_track = self.has_track.lock().map(|h| *h).unwrap_or(false);
+        let pos = self.position();
+        let cur_file = self.current_file.lock().ok().and_then(|f| f.clone());
+        let vol = self.volume.lock().map(|v| *v).unwrap_or(0.85);
+
+        // Drop the old Sink and OutputStream first so Windows WASAPI releases device handles cleanly.
+        if let Ok(mut s_guard) = self.sink.lock() {
+            if let Some(old) = s_guard.take() {
+                old.stop();
+            }
+        }
+        if let Ok(mut out_guard) = self.output.lock() {
+            *out_guard = None;
+        }
+
+        let (stream, handle, resolved_name) = match open_output_for(preferred) {
+            Ok(res) => res,
+            Err(e) => {
+                if let Ok(mut a) = self.active_device.lock() {
+                    *a = None;
+                }
+                if let Ok(mut h) = self.has_track.lock() {
+                    *h = false;
+                }
+                return Err(e);
+            }
+        };
+
+        if let Ok(mut out_guard) = self.output.lock() {
+            *out_guard = Some((stream, handle));
+        }
+        if let Ok(mut a) = self.active_device.lock() {
+            *a = resolved_name.clone();
+        }
+
+        if had_track {
+            if let Some(path) = cur_file {
+                if path.exists() {
+                    if let Ok(src) = SymphoniaFileSource::open(&path) {
+                        let total = src.total_duration();
+                        let eq = EqSource::new(src, self.gains.clone());
+                        if let Ok(out_guard) = self.output.lock() {
+                            if let Some((_, ref hnd)) = *out_guard {
+                                if let Ok(new_sink) = Sink::try_new(hnd) {
+                                    new_sink.set_volume(vol);
+                                    if !was_playing {
+                                        new_sink.pause();
+                                    }
+                                    new_sink.append(eq);
+                                    if pos > Duration::from_millis(200) {
+                                        let _ = new_sink.try_seek(pos);
+                                    }
+                                    if let Ok(mut s_guard) = self.sink.lock() {
+                                        *s_guard = Some(new_sink);
+                                    }
+                                    if let Ok(mut d) = self.duration.lock() {
+                                        *d = total;
+                                    }
+                                    if let Ok(mut h) = self.has_track.lock() {
+                                        *h = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(resolved_name)
     }
 
     pub fn set_eq_gains(&self, db_values: &[f32; 5]) {
@@ -448,8 +645,12 @@ impl AudioEngine {
     where
         S: Source<Item = f32> + Send + 'static,
     {
-        let new_sink = Sink::try_new(&self.stream_handle)
-            .map_err(|e| format!("Audio sink failed: {}", e))?;
+        let out_guard = self.output.lock().map_err(|_| "Output lock".to_string())?;
+        let Some((_, ref stream_handle)) = *out_guard else {
+            return Err("No audio output device available".into());
+        };
+        let new_sink =
+            Sink::try_new(stream_handle).map_err(|e| format!("Audio sink failed: {}", e))?;
         let vol = *self.volume.lock().map_err(|_| "Volume lock".to_string())?;
         new_sink.set_volume(vol);
         new_sink.append(eq);
@@ -465,10 +666,18 @@ impl AudioEngine {
     }
 
     pub fn play_file(&self, path: &Path) -> Result<Option<Duration>, String> {
+        if let Ok(mut f) = self.current_file.lock() {
+            *f = None;
+        }
+        let _ = self.check_and_sync_device();
         let src = SymphoniaFileSource::open(path)?;
         let total = src.total_duration();
         let eq = EqSource::new(src, self.gains.clone());
-        self.start_eq_sink(eq, total)
+        let res = self.start_eq_sink(eq, total)?;
+        if let Ok(mut f) = self.current_file.lock() {
+            *f = Some(path.to_path_buf());
+        }
+        Ok(res)
     }
 
     pub fn stop(&self) {
@@ -476,6 +685,9 @@ impl AudioEngine {
             if let Some(old) = guard.take() {
                 old.stop();
             }
+        }
+        if let Ok(mut f) = self.current_file.lock() {
+            *f = None;
         }
         if let Ok(mut h) = self.has_track.lock() {
             *h = false;
@@ -558,5 +770,21 @@ impl AudioEngine {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_output_devices_does_not_panic_and_eq_clamps() {
+        let _devices = AudioEngine::list_output_devices();
+        if let Ok(engine) = AudioEngine::new() {
+            engine.set_eq_gains(&[20.0, -25.0, 3.5, 0.0, 10.0]);
+            assert_eq!(engine.gains[0].load(Ordering::Relaxed), 120);
+            assert_eq!(engine.gains[1].load(Ordering::Relaxed), -120);
+            assert_eq!(engine.gains[2].load(Ordering::Relaxed), 35);
+        }
     }
 }

@@ -262,6 +262,10 @@ pub struct ArchiveTuneApp {
     available_update: Option<ReleaseInfo>,
     update_banner_dismissed: bool,
     downloaded_update_path: Option<PathBuf>,
+
+    audio_devices: Vec<String>,
+    last_audio_poll: Instant,
+    modal_was_open: bool,
 }
 
 impl ArchiveTuneApp {
@@ -292,6 +296,14 @@ impl ArchiveTuneApp {
             .and_then(|s| serde_json::from_str::<[f32; 5]>(s).ok())
             .unwrap_or([0.0; 5]);
         audio.set_eq_gains(&eq_gains);
+        if let Some(pref_dev) = settings
+            .get("audio_output_device")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let _ = audio.set_preferred_device(Some(pref_dev.to_string()));
+        }
+        let audio_devices = AudioEngine::list_output_devices();
 
         let liked_list = db.list_liked().unwrap_or_default();
         let liked_ids = liked_list.iter().map(|t| t.video_id.clone()).collect();
@@ -378,6 +390,9 @@ impl ArchiveTuneApp {
             available_update: None,
             update_banner_dismissed: false,
             downloaded_update_path: None,
+            audio_devices,
+            last_audio_poll: Instant::now(),
+            modal_was_open: false,
         };
         app.refresh_home();
         if app.bool_setting("auto_check_updates", true) {
@@ -2478,6 +2493,53 @@ impl ArchiveTuneApp {
             }
             m3_setting_divider(ui, &tokens);
 
+            ui.label(RichText::new("Audio Output Device (Headset / Speaker)").size(14.0).strong());
+            let active_dev = self
+                .audio
+                .active_device_name()
+                .unwrap_or_else(|| "System Default".into());
+            let pref_dev = self.audio.preferred_device_name();
+            ui.label(
+                RichText::new(format!("Active: {} (auto-switches when headset connects)", active_dev))
+                    .size(12.5)
+                    .color(tokens.on_surface_variant),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if m3_chip(ui, "System Default (Auto-Switch)", pref_dev.is_none(), &tokens).clicked() {
+                    self.save_setting("audio_output_device", "");
+                    match self.audio.set_preferred_device(None) {
+                        Ok(dev) => self.notify(format!(
+                            "Audio output: {}",
+                            dev.unwrap_or_else(|| "System Default".into())
+                        )),
+                        Err(e) => self.notify(format!("Audio switch error: {}", e)),
+                    }
+                }
+                for dev_name in self.audio_devices.clone() {
+                    let selected = pref_dev.as_deref() == Some(dev_name.as_str());
+                    if m3_chip(ui, &dev_name, selected, &tokens).clicked() {
+                        self.save_setting("audio_output_device", &dev_name);
+                        match self.audio.set_preferred_device(Some(dev_name.clone())) {
+                            Ok(dev) => self.notify(format!(
+                                "Audio output: {}",
+                                dev.unwrap_or(dev_name)
+                            )),
+                            Err(e) => self.notify(format!("Audio switch error: {}", e)),
+                        }
+                    }
+                }
+                if m3_button(ui, "Refresh Devices", false, &tokens).clicked() {
+                    self.audio_devices = AudioEngine::list_output_devices();
+                    if let Some(dev) = self.audio.check_and_sync_device() {
+                        self.notify(format!("Audio output: {}", dev));
+                    } else {
+                        self.notify(format!("Found {} audio device(s)", self.audio_devices.len()));
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
             ui.label(RichText::new("Audio Streaming Quality").size(14.0).strong());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -3314,10 +3376,32 @@ impl ArchiveTuneApp {
 
     fn render_modals(&mut self, ctx: &egui::Context) {
         let tokens = self.tokens;
+        let any_modal = self.action_track.is_some() || self.playlist_modal_track.is_some();
+        if !any_modal {
+            self.modal_was_open = false;
+            return;
+        }
+        let allow_outside_close = self.modal_was_open;
+        self.modal_was_open = true;
+
+        let screen = ctx.screen_rect();
+        let backdrop_resp = egui::Area::new(egui::Id::new("modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(Pos2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+                resp
+            })
+            .inner;
+
+        let mut close_all = false;
         if let Some(track) = self.action_track.clone() {
             let mut open = true;
             egui::Window::new("Track Options")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -3389,6 +3473,7 @@ impl ArchiveTuneApp {
                     if m3_menu_item(ui, IconKind::Plus, "Add to Playlist", false, &tokens).clicked() {
                         self.playlist_modal_track = Some(track.clone());
                         self.action_track = None;
+                        self.modal_was_open = false;
                     }
 
                     m3_setting_divider(ui, &tokens);
@@ -3437,7 +3522,7 @@ impl ArchiveTuneApp {
                     }
                 });
             if !open {
-                self.action_track = None;
+                close_all = true;
             }
         }
 
@@ -3445,6 +3530,7 @@ impl ArchiveTuneApp {
             let mut open = true;
             egui::Window::new("Add to Playlist")
                 .open(&mut open)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
@@ -3520,14 +3606,26 @@ impl ArchiveTuneApp {
                     });
                 });
             if !open {
-                self.playlist_modal_track = None;
+                close_all = true;
             }
+        }
+
+        if close_all || (allow_outside_close && backdrop_resp.clicked()) {
+            self.action_track = None;
+            self.playlist_modal_track = None;
         }
     }
 }
 
 impl eframe::App for ArchiveTuneApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.last_audio_poll.elapsed() >= Duration::from_millis(1500) {
+            self.last_audio_poll = Instant::now();
+            if let Some(dev) = self.audio.check_and_sync_device() {
+                self.audio_devices = AudioEngine::list_output_devices();
+                self.notify(format!("Audio output: {}", dev));
+            }
+        }
         self.video.sync_playback(
             self.audio.position().as_millis() as i64,
             self.audio.is_playing(),

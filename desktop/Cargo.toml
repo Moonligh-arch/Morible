@@ -1,6 +1,6 @@
 [package]
 name = "morible-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ultra-lightweight 100% Pure-Rust native Windows music and video player (Morible Desktop)"
 authors = ["Moonlight"]
 edition = "2021"
