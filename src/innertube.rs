@@ -1,6 +1,8 @@
 use crate::clients::WEB_REMIX;
+use crate::db::{Db, TasteProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -15,6 +17,10 @@ pub struct TrackItem {
     pub thumbnail: String,
     pub duration_secs: i64,
     pub duration_text: String,
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default)]
+    pub is_autoplay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +44,15 @@ pub struct BrowseCard {
 pub struct HomeSection {
     pub title: String,
     pub items: Vec<HomeItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalizedHome {
+    pub taste: TasteProfile,
+    pub quick_picks: Vec<TrackItem>,
+    pub because_you_liked: Vec<HomeSection>,
+    pub recommended_videos: Vec<TrackItem>,
+    pub editorial_sections: Vec<HomeSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +140,144 @@ impl InnerTubeClient {
         Ok(sections)
     }
 
+    pub async fn get_personalized_home(
+        &self,
+        db: &Db,
+        cookie: Option<&str>,
+        include_editorial: bool,
+    ) -> Result<PersonalizedHome, String> {
+        let taste = db.get_taste_profile()?;
+        let disliked = db.list_disliked_ids()?;
+
+        let seed_vid = taste.seed_tracks.first().map(|t| t.video_id.clone());
+        let top_artist_1 = taste.top_artists.first().map(|a| a.name.clone());
+        let top_artist_2 = taste.top_artists.get(1).map(|a| a.name.clone());
+
+        let quick_fut = async {
+            if let Some(ref vid) = seed_vid {
+                if let Ok(list) = self.get_up_next(vid, None, cookie).await {
+                    if !list.is_empty() {
+                        return Ok(list);
+                    }
+                }
+            }
+            self.search("top music hits", "songs", cookie)
+                .await
+                .map(|r| r.tracks)
+        };
+
+        let video_query = top_artist_1
+            .as_deref()
+            .map(|a| format!("{} official music video", a))
+            .unwrap_or_else(|| "official music video".to_string());
+        let videos_fut = self.search(&video_query, "videos", cookie);
+
+        let artist1_fut = async {
+            match top_artist_1.as_deref() {
+                Some(a) => self.search(a, "songs", cookie).await.ok().map(|r| (a.to_string(), r.tracks)),
+                None => None,
+            }
+        };
+        let artist2_fut = async {
+            match top_artist_2.as_deref() {
+                Some(a) => self.search(a, "songs", cookie).await.ok().map(|r| (a.to_string(), r.tracks)),
+                None => None,
+            }
+        };
+        let editorial_fut = async {
+            if include_editorial {
+                self.get_home(cookie).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let (quick_res, videos_res, art1_res, art2_res, editorial_sections) =
+            tokio::join!(quick_fut, videos_fut, artist1_fut, artist2_fut, editorial_fut);
+
+        let mut seen_quick = HashSet::new();
+        let quick_picks: Vec<TrackItem> = quick_res
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| {
+                !t.thumbnail.is_empty()
+                    && !disliked.contains(&t.video_id)
+                    && seen_quick.insert(t.video_id.clone())
+            })
+            .take(16)
+            .collect();
+
+        let recommended_videos: Vec<TrackItem> = videos_res
+            .map(|r| r.tracks)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.thumbnail.is_empty() && !disliked.contains(&t.video_id))
+            .map(|mut t| {
+                t.is_video = true;
+                t
+            })
+            .take(12)
+            .collect();
+
+        let mut because_you_liked = Vec::new();
+        for res in [art1_res, art2_res].into_iter().flatten() {
+            let (artist_name, tracks) = res;
+            let items: Vec<HomeItem> = tracks
+                .into_iter()
+                .filter(|t| !t.thumbnail.is_empty() && !disliked.contains(&t.video_id))
+                .take(12)
+                .map(HomeItem::Track)
+                .collect();
+            if !items.is_empty() {
+                because_you_liked.push(HomeSection {
+                    title: format!("Because you like {}", artist_name),
+                    items,
+                });
+            }
+        }
+
+        Ok(PersonalizedHome {
+            taste,
+            quick_picks,
+            because_you_liked,
+            recommended_videos,
+            editorial_sections,
+        })
+    }
+
+    pub async fn get_autoplay_tracks(
+        &self,
+        seed_video_id: &str,
+        exclude_ids: &HashSet<String>,
+        taste: &TasteProfile,
+        cookie: Option<&str>,
+    ) -> Result<Vec<TrackItem>, String> {
+        let mut candidates = self
+            .get_up_next(seed_video_id, None, cookie)
+            .await
+            .unwrap_or_default();
+
+        if candidates.iter().all(|t| exclude_ids.contains(&t.video_id)) {
+            if let Some(artist) = taste.top_artists.first() {
+                if let Ok(sr) = self.search(&artist.name, "songs", cookie).await {
+                    candidates.extend(sr.tracks);
+                }
+            }
+        }
+
+        let mut seen = exclude_ids.clone();
+        let out: Vec<TrackItem> = candidates
+            .into_iter()
+            .filter(|t| seen.insert(t.video_id.clone()))
+            .map(|mut t| {
+                t.is_autoplay = true;
+                t
+            })
+            .take(10)
+            .collect();
+        Ok(out)
+    }
+
     pub async fn search(
         &self,
         query: &str,
@@ -147,6 +300,11 @@ impl InnerTubeClient {
         let mut tracks = Vec::new();
         let mut cards = Vec::new();
         collect_search_items(&json, &mut tracks, &mut cards);
+        if filter == "videos" {
+            for t in &mut tracks {
+                t.is_video = true;
+            }
+        }
         Ok(SearchResults { tracks, cards })
     }
 
@@ -333,6 +491,16 @@ fn parse_responsive_item(renderer: &Value, fallback_thumb: &str) -> Option<HomeI
         .and_then(Value::as_str)
         .unwrap_or("");
 
+    let video_type = renderer
+        .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            renderer
+                .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+
     let mut artists: Vec<String> = Vec::new();
     let mut artist_id: Option<String> = None;
     let mut album = String::new();
@@ -392,6 +560,9 @@ fn parse_responsive_item(renderer: &Value, fallback_thumb: &str) -> Option<HomeI
     }
 
     if let Some(vid) = video_id {
+        let is_video = video_type == "MUSIC_VIDEO_TYPE_OMV"
+            || video_type == "MUSIC_VIDEO_TYPE_UGC"
+            || subtitle_parts.iter().any(|s| s.eq_ignore_ascii_case("Video"));
         let artist_str = if !artists.is_empty() {
             artists.join(", ")
         } else {
@@ -419,6 +590,8 @@ fn parse_responsive_item(renderer: &Value, fallback_thumb: &str) -> Option<HomeI
             } else {
                 duration_text
             },
+            is_video,
+            is_autoplay: false,
         }));
     }
 
@@ -452,11 +625,21 @@ fn parse_two_row_item(renderer: &Value) -> Option<HomeItem> {
     let thumb = best_thumbnail(
         renderer.pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail"),
     );
+    if thumb.is_empty() {
+        return None;
+    }
 
     if let Some(vid) = renderer
         .pointer("/navigationEndpoint/watchEndpoint/videoId")
         .and_then(Value::as_str)
     {
+        let video_type = renderer
+            .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_video = video_type == "MUSIC_VIDEO_TYPE_OMV"
+            || video_type == "MUSIC_VIDEO_TYPE_UGC"
+            || subtitle.to_ascii_lowercase().contains("views");
         let clean_artist = subtitle
             .split('•')
             .next()
@@ -477,6 +660,8 @@ fn parse_two_row_item(renderer: &Value) -> Option<HomeItem> {
             thumbnail: thumb,
             duration_secs: 0,
             duration_text: String::new(),
+            is_video,
+            is_autoplay: false,
         }));
     }
 
@@ -629,6 +814,8 @@ fn collect_search_items(val: &Value, tracks: &mut Vec<TrackItem>, cards: &mut Ve
                         thumbnail: thumb,
                         duration_secs: 0,
                         duration_text: String::new(),
+                        is_video: false,
+                        is_autoplay: false,
                     });
                 } else if let Some(bid) = card_shelf
                     .pointer("/onTap/browseEndpoint/browseId")
@@ -775,7 +962,8 @@ fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
                     .to_string();
                 let title = runs_text(r.get("title"));
                 if !video_id.is_empty() && !title.is_empty() {
-                    let byline = runs_text(r.get("longBylineText").or_else(|| r.get("shortBylineText")));
+                    let byline =
+                        runs_text(r.get("longBylineText").or_else(|| r.get("shortBylineText")));
                     let parts: Vec<&str> = byline.split('•').map(str::trim).collect();
                     let artist = parts.first().copied().unwrap_or("Unknown Artist").to_string();
                     let album = parts.get(1).copied().unwrap_or("").to_string();
@@ -792,6 +980,8 @@ fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
                         thumbnail,
                         duration_secs,
                         duration_text,
+                        is_video: false,
+                        is_autoplay: false,
                     });
                 }
                 return;
@@ -818,7 +1008,7 @@ mod tests {
         let http = reqwest::Client::builder()
             .gzip(true)
             .deflate(true)
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(12))
             .build()
             .unwrap();
         let yt = InnerTubeClient::new(http);

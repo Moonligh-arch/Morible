@@ -1,0 +1,688 @@
+use crate::clients::{YouTubeClientProfile, PLAYBACK_FALLBACK_CLIENTS, WEB_REMIX};
+use crate::innertube::InnerTubeClient;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::RwLock;
+use url::Url;
+
+const EXPIRY_SAFETY_MS: u64 = 60_000;
+const DEFAULT_EXPIRE_SECS: u64 = 300;
+const CLIENT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+const MAX_STREAM_CACHE: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub mime_type: String,
+    pub bitrate: u64,
+    pub itag: i64,
+    pub content_length: Option<u64>,
+    pub user_agent: String,
+    pub client_key: String,
+    pub expires_at_ms: u64,
+    pub has_audio: bool,
+    pub resolved_video_id: String,
+}
+
+pub struct StreamResolver {
+    http: reqwest::Client,
+    cache: Mutex<HashMap<(String, String), ResolvedStream>>,
+    failed_clients: Mutex<HashMap<String, Instant>>,
+    last_successful_client: Mutex<Option<String>>,
+    visitor_data: RwLock<Option<String>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+impl StreamResolver {
+    pub fn new(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            cache: Mutex::new(HashMap::new()),
+            failed_clients: Mutex::new(HashMap::new()),
+            last_successful_client: Mutex::new(None),
+            visitor_data: RwLock::new(None),
+        }
+    }
+
+    async fn ensure_visitor_data(&self, force_refresh: bool) -> Result<String, String> {
+        if !force_refresh {
+            if let Some(cached) = self.visitor_data.read().await.clone() {
+                return Ok(cached);
+            }
+        }
+
+        let url = format!("{}?prettyPrint=false", WEB_REMIX.api_url("browse"));
+        let body = json!({
+            "context": WEB_REMIX.build_context(None, "US", "en"),
+            "browseId": "FEmusic_home"
+        });
+        let resp = WEB_REMIX
+            .apply_headers(self.http.post(&url), None, None)
+            .timeout(Duration::from_secs(12))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("visitorData fetch failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("visitorData HTTP {}", resp.status().as_u16()));
+        }
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("visitorData invalid JSON: {}", e))?;
+        let vd = payload
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "visitorData missing in browse response".to_string())?
+            .to_string();
+
+        *self.visitor_data.write().await = Some(vd.clone());
+        Ok(vd)
+    }
+
+    pub async fn resolve(&self, video_id: &str, quality: &str) -> Result<ResolvedStream, String> {
+        let q = if quality.eq_ignore_ascii_case("low") {
+            "low"
+        } else {
+            "high"
+        };
+        self.resolve_kind(video_id, q, false).await
+    }
+
+    pub async fn resolve_video(&self, video_id: &str) -> Result<ResolvedStream, String> {
+        self.resolve_kind(video_id, "video", true).await
+    }
+
+    pub async fn resolve_with_fallback(
+        &self,
+        yt: &InnerTubeClient,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        quality: &str,
+    ) -> Result<ResolvedStream, String> {
+        let q_tag = if quality.eq_ignore_ascii_case("low") {
+            "low"
+        } else {
+            "high"
+        };
+        match self.resolve(video_id, q_tag).await {
+            Ok(resolved) => Ok(resolved),
+            Err(primary_err) => {
+                if title.trim().is_empty() {
+                    return Err(primary_err);
+                }
+                let query = format!("{} {}", title.trim(), artist.trim());
+                let mut candidates = Vec::new();
+                if let Ok(sr) = yt.search(&query, "videos", None).await {
+                    candidates.extend(sr.tracks);
+                }
+                if candidates.len() < 3 {
+                    if let Ok(sr2) = yt.search(&query, "songs", None).await {
+                        candidates.extend(sr2.tracks);
+                    }
+                }
+                let mut tried = HashSet::new();
+                tried.insert(video_id.to_string());
+                let mut attempts = 0usize;
+                for cand in candidates {
+                    if !tried.insert(cand.video_id.clone()) {
+                        continue;
+                    }
+                    attempts += 1;
+                    if let Ok(resolved) = self.resolve(&cand.video_id, q_tag).await {
+                        if let Ok(mut cache) = self.cache.lock() {
+                            if cache.len() >= MAX_STREAM_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(
+                                (video_id.to_string(), q_tag.to_string()),
+                                resolved.clone(),
+                            );
+                        }
+                        return Ok(resolved);
+                    }
+                    if attempts >= 3 {
+                        break;
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    async fn resolve_video_pair(
+        &self,
+        video_id: &str,
+        quality: &str,
+    ) -> Result<(ResolvedStream, Option<ResolvedStream>), String> {
+        let vs = self.resolve_video(video_id).await?;
+        if vs.has_audio {
+            Ok((vs, None))
+        } else {
+            let aud = self.resolve(video_id, quality).await?;
+            Ok((aud, Some(vs)))
+        }
+    }
+
+    pub async fn resolve_video_with_fallback(
+        &self,
+        yt: &InnerTubeClient,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+        quality: &str,
+    ) -> Result<(ResolvedStream, Option<ResolvedStream>), String> {
+        match self.resolve_video_pair(video_id, quality).await {
+            Ok(pair) => Ok(pair),
+            Err(primary_err) => {
+                if title.trim().is_empty() {
+                    return Err(primary_err);
+                }
+                let query = format!("{} {}", title.trim(), artist.trim());
+                let candidates = yt
+                    .search(&query, "videos", None)
+                    .await
+                    .map(|sr| sr.tracks)
+                    .unwrap_or_default();
+                let mut tried = HashSet::new();
+                tried.insert(video_id.to_string());
+                let mut attempts = 0usize;
+                for cand in candidates {
+                    if !tried.insert(cand.video_id.clone()) {
+                        continue;
+                    }
+                    attempts += 1;
+                    if let Ok(pair) = self.resolve_video_pair(&cand.video_id, quality).await {
+                        return Ok(pair);
+                    }
+                    if attempts >= 3 {
+                        break;
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    async fn resolve_kind(
+        &self,
+        video_id: &str,
+        cache_tag: &str,
+        want_video: bool,
+    ) -> Result<ResolvedStream, String> {
+        let key = (video_id.to_string(), cache_tag.to_string());
+
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(cached) = cache.get(&key) {
+                if cached.expires_at_ms > now_ms() + EXPIRY_SAFETY_MS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+
+        let mut errors = Vec::new();
+        for refresh in [false, true] {
+            let vd = self.ensure_visitor_data(refresh).await.ok();
+            let ordered = self.ordered_clients();
+            let mut pass_errors = Vec::new();
+
+            for client in ordered {
+                match self
+                    .try_client(video_id, cache_tag, want_video, client, vd.as_deref())
+                    .await
+                {
+                    Ok(resolved) => {
+                        if let Ok(mut last) = self.last_successful_client.lock() {
+                            *last = Some(client.key.to_string());
+                        }
+                        if let Ok(mut cache) = self.cache.lock() {
+                            if cache.len() >= MAX_STREAM_CACHE {
+                                cache.clear();
+                            }
+                            cache.insert(key, resolved.clone());
+                        }
+                        return Ok(resolved);
+                    }
+                    Err(err) => {
+                        pass_errors.push(format!("{}: {}", client.key, err));
+                    }
+                }
+            }
+            errors = pass_errors;
+            if let Ok(mut failed) = self.failed_clients.lock() {
+                failed.clear();
+            }
+        }
+
+        Err(format!(
+            "All playback clients failed for {} ({}): {}",
+            video_id,
+            cache_tag,
+            errors.join(" | ")
+        ))
+    }
+
+    fn ordered_clients(&self) -> Vec<YouTubeClientProfile> {
+        let now = Instant::now();
+        let preferred = self
+            .last_successful_client
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let failed = self
+            .failed_clients
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let mut active: Vec<YouTubeClientProfile> = Vec::new();
+        let mut cooled: Vec<YouTubeClientProfile> = Vec::new();
+
+        for &c in PLAYBACK_FALLBACK_CLIENTS {
+            let is_failed = failed.get(c.key).is_some_and(|until| *until > now);
+            if is_failed {
+                cooled.push(c);
+            } else {
+                active.push(c);
+            }
+        }
+
+        if let Some(pref) = preferred {
+            if let Some(pos) = active.iter().position(|c| c.key == pref) {
+                let first = active.remove(pos);
+                active.insert(0, first);
+            }
+        }
+
+        active.extend(cooled);
+        active
+    }
+
+    async fn try_client(
+        &self,
+        video_id: &str,
+        quality: &str,
+        want_video: bool,
+        client: YouTubeClientProfile,
+        visitor_data: Option<&str>,
+    ) -> Result<ResolvedStream, String> {
+        let url = format!("{}?prettyPrint=false", client.api_url("player"));
+        let body = json!({
+            "context": client.build_context(visitor_data, "US", "en"),
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+
+        let req = client
+            .apply_headers(self.http.post(&url), None, visitor_data)
+            .timeout(Duration::from_secs(14))
+            .json(&body);
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("player request failed: {}", e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("player HTTP {}", status.as_u16()));
+        }
+
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid player JSON: {}", e))?;
+
+        let playability = payload
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if playability != "OK" {
+            let reason = payload
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unplayable");
+            return Err(format!("playability={} ({})", playability, reason));
+        }
+
+        let format = if want_video {
+            pick_best_video_format(&payload)
+                .ok_or_else(|| "no direct MP4 video format URL".to_string())?
+        } else {
+            pick_best_audio_format(&payload, quality)
+                .ok_or_else(|| "no direct AAC/MP4 audio format URL".to_string())?
+        };
+
+        let probe_status = self
+            .probe_stream(&format.url, client.user_agent, format.content_length)
+            .await?;
+        if matches!(probe_status, 403 | 404 | 410 | 416) {
+            if let Ok(mut failed) = self.failed_clients.lock() {
+                failed.insert(client.key.to_string(), Instant::now() + CLIENT_COOLDOWN);
+            }
+            return Err(format!("probe HTTP {}", probe_status));
+        }
+        if !(200..300).contains(&probe_status) {
+            return Err(format!("unexpected probe HTTP {}", probe_status));
+        }
+
+        let api_expire = payload
+            .pointer("/streamingData/expiresInSeconds")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+        let expires_at_ms = resolve_expiry_ms(&format.url, api_expire);
+
+        Ok(ResolvedStream {
+            url: format.url,
+            mime_type: format.mime_type,
+            bitrate: format.bitrate,
+            itag: format.itag,
+            content_length: format.content_length,
+            user_agent: client.user_agent.to_string(),
+            client_key: client.key.to_string(),
+            expires_at_ms,
+            has_audio: format.has_audio,
+            resolved_video_id: video_id.to_string(),
+        })
+    }
+
+    async fn probe_stream(
+        &self,
+        stream_url: &str,
+        user_agent: &str,
+        content_length: Option<u64>,
+    ) -> Result<u16, String> {
+        let range = if let Some(len) = content_length.filter(|&l| l > 1_100_000) {
+            format!("bytes={}-{}", len - 65536, len - 1)
+        } else {
+            "bytes=0-65535".to_string()
+        };
+        let resp = self
+            .http
+            .get(stream_url)
+            .timeout(Duration::from_secs(10))
+            .header("User-Agent", user_agent)
+            .header("Range", range)
+            .send()
+            .await
+            .map_err(|e| format!("probe error: {}", e))?;
+        Ok(resp.status().as_u16())
+    }
+}
+
+struct SelectedFormat {
+    url: String,
+    mime_type: String,
+    bitrate: u64,
+    itag: i64,
+    content_length: Option<u64>,
+    height: u64,
+    has_audio: bool,
+    is_avc1: bool,
+}
+
+fn pick_best_audio_format(payload: &Value, quality: &str) -> Option<SelectedFormat> {
+    let adaptive = payload
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let regular = payload
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut candidates: Vec<SelectedFormat> = adaptive
+        .into_iter()
+        .chain(regular)
+        .filter_map(|item| {
+            let mime = item.get("mimeType")?.as_str()?;
+            // Pure-Rust symphonia decodes audio/mp4 (AAC in ISO-MP4) and audio/mpeg natively;
+            // also allow audio/mp4 muxed fallback if needed.
+            if !mime.starts_with("audio/mp4") && !mime.starts_with("audio/mpeg") {
+                return None;
+            }
+            let url = item.get("url")?.as_str()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let bitrate = item.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let itag = item.get("itag").and_then(Value::as_i64).unwrap_or(0);
+            let content_length = item
+                .get("contentLength")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").trim().to_string();
+            Some(SelectedFormat {
+                url: url.to_string(),
+                mime_type: clean_mime,
+                bitrate,
+                itag,
+                content_length,
+                height: 0,
+                has_audio: true,
+                is_avc1: false,
+            })
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return pick_best_video_format(payload);
+    }
+
+    if quality == "low" {
+        candidates.sort_by_key(|c| (c.bitrate < 40_000, c.bitrate));
+    } else {
+        candidates.sort_by(|a, b| b.bitrate.cmp(&a.bitrate));
+    }
+
+    candidates.into_iter().next()
+}
+
+fn pick_best_video_format(payload: &Value) -> Option<SelectedFormat> {
+    let regular = payload
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut muxed: Vec<SelectedFormat> = regular
+        .into_iter()
+        .filter_map(|item| {
+            let mime = item.get("mimeType")?.as_str()?;
+            if !mime.starts_with("video/mp4") {
+                return None;
+            }
+            let url = item.get("url")?.as_str()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let bitrate = item.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let itag = item.get("itag").and_then(Value::as_i64).unwrap_or(0);
+            let height = item.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let content_length = item
+                .get("contentLength")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            Some(SelectedFormat {
+                url: url.to_string(),
+                mime_type: "video/mp4".to_string(),
+                bitrate,
+                itag,
+                content_length,
+                height,
+                has_audio: true,
+                is_avc1: mime.contains("avc1"),
+            })
+        })
+        .collect();
+
+    if !muxed.is_empty() {
+        muxed.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.bitrate.cmp(&a.bitrate)));
+        return muxed.into_iter().next();
+    }
+
+    let adaptive = payload
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut adaptive_vids: Vec<SelectedFormat> = adaptive
+        .into_iter()
+        .filter_map(|item| {
+            let mime = item.get("mimeType")?.as_str()?;
+            if !mime.starts_with("video/mp4") {
+                return None;
+            }
+            let url = item.get("url")?.as_str()?.trim();
+            if url.is_empty() {
+                return None;
+            }
+            let bitrate = item.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+            let itag = item.get("itag").and_then(Value::as_i64).unwrap_or(0);
+            let height = item.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let content_length = item
+                .get("contentLength")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            Some(SelectedFormat {
+                url: url.to_string(),
+                mime_type: "video/mp4".to_string(),
+                bitrate,
+                itag,
+                content_length,
+                height,
+                has_audio: false,
+                is_avc1: mime.contains("avc1"),
+            })
+        })
+        .collect();
+
+    if adaptive_vids.is_empty() {
+        return None;
+    }
+
+    adaptive_vids.sort_by(|a, b| {
+        let rank = |f: &SelectedFormat| {
+            let le_720 = f.height <= 720;
+            let h_score = if le_720 {
+                f.height
+            } else {
+                10_000u64.saturating_sub(f.height)
+            };
+            (f.is_avc1, le_720, h_score, f.bitrate)
+        };
+        rank(b).cmp(&rank(a))
+    });
+    adaptive_vids.into_iter().next()
+}
+
+fn resolve_expiry_ms(stream_url: &str, api_expire: Option<u64>) -> u64 {
+    if let Ok(parsed) = Url::parse(stream_url) {
+        if let Some((_, val)) = parsed.query_pairs().find(|(k, _)| k == "expire") {
+            if let Ok(epoch_secs) = val.parse::<u64>() {
+                return epoch_secs * 1000;
+            }
+        }
+    }
+    now_ms() + api_expire.unwrap_or(DEFAULT_EXPIRE_SECS).max(1) * 1000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::innertube::InnerTubeClient;
+
+    #[tokio::test]
+    async fn live_anti_403_stream_resolution_succeeds() {
+        let http = reqwest::Client::builder()
+            .gzip(true)
+            .deflate(true)
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .unwrap();
+        let yt = InnerTubeClient::new(http.clone());
+        let results = yt
+            .search("never gonna give you up", "songs", None)
+            .await
+            .expect("search track");
+        let track = results.tracks.first().expect("at least one song result");
+        let resolver = StreamResolver::new(http);
+        let stream = resolver
+            .resolve(&track.video_id, "high")
+            .await
+            .expect("resolve live audio stream");
+        assert!(stream.url.starts_with("https://"));
+        assert!(stream.bitrate > 0);
+    }
+
+    #[tokio::test]
+    async fn live_full_download_and_rodio_decode_succeeds() {
+        let http = reqwest::Client::builder()
+            .gzip(true)
+            .deflate(true)
+            .connect_timeout(Duration::from_secs(12))
+            .build()
+            .unwrap();
+        let yt = InnerTubeClient::new(http.clone());
+        let resolver = StreamResolver::new(http.clone());
+
+        let resolved = resolver
+            .resolve_with_fallback(&yt, "dQw4w9WgXcQ", "Never Gonna Give You Up", "Rick Astley", "high")
+            .await
+            .expect("resolve live VISIONOS audio stream");
+        assert!(resolved.url.starts_with("https://"));
+
+        let dest = std::env::temp_dir().join("archivetune_test_e2e.m4a");
+        let tmp = dest.with_extension("part");
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_file(&tmp);
+
+        crate::download::download_ranged_to_path(
+            &http,
+            &resolved.url,
+            &resolved.user_agent,
+            resolved.content_length,
+            &tmp,
+            &dest,
+            |_, _| {},
+        )
+        .await
+        .expect("full audio download past 1MB");
+
+        let meta = std::fs::metadata(&dest).expect("downloaded file exists");
+        assert!(meta.len() > 1_200_000, "downloaded size {} <= 1.2MB", meta.len());
+
+        use rodio::Source;
+        let mut source =
+            crate::audio::SymphoniaFileSource::open(&dest).expect("symphonia decode m4a");
+        assert!(source.channels() >= 1);
+        assert!(source.sample_rate() >= 8000);
+        assert!(source.total_duration().is_some());
+        let head: Vec<f32> = source.by_ref().take(4096).collect();
+        assert_eq!(head.len(), 4096, "expected 4096 decoded PCM samples");
+        assert!(
+            head.iter().any(|&s| s.abs() > 1e-5),
+            "expected non-silent PCM samples"
+        );
+        source
+            .try_seek(Duration::from_secs(30))
+            .expect("seek to 30s");
+        let mid: Vec<f32> = source.take(2048).collect();
+        assert_eq!(mid.len(), 2048, "expected 2048 PCM samples after seek");
+
+        let _ = std::fs::remove_file(&dest);
+    }
+}

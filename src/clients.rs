@@ -51,6 +51,7 @@ pub const ANDROID_VR_1_65_10: YouTubeClientProfile = YouTubeClientProfile {
     supports_cookie: false,
 };
 
+#[allow(dead_code)]
 pub const ANDROID_VR_1_61_48: YouTubeClientProfile = YouTubeClientProfile {
     key: "ANDROID_VR_1_61_48",
     client_name: "ANDROID_VR",
@@ -67,6 +68,7 @@ pub const ANDROID_VR_1_61_48: YouTubeClientProfile = YouTubeClientProfile {
     supports_cookie: false,
 };
 
+#[allow(dead_code)]
 pub const ANDROID_VR_1_43_32: YouTubeClientProfile = YouTubeClientProfile {
     key: "ANDROID_VR_1_43_32",
     client_name: "ANDROID_VR",
@@ -83,6 +85,7 @@ pub const ANDROID_VR_1_43_32: YouTubeClientProfile = YouTubeClientProfile {
     supports_cookie: false,
 };
 
+#[allow(dead_code)]
 pub const ANDROID_VR_NO_AUTH: YouTubeClientProfile = YouTubeClientProfile {
     key: "ANDROID_VR_NO_AUTH",
     client_name: "ANDROID_VR",
@@ -115,6 +118,7 @@ pub const VISIONOS: YouTubeClientProfile = YouTubeClientProfile {
     supports_cookie: false,
 };
 
+#[allow(dead_code)]
 pub const IOS: YouTubeClientProfile = YouTubeClientProfile {
     key: "IOS",
     client_name: "IOS",
@@ -131,6 +135,7 @@ pub const IOS: YouTubeClientProfile = YouTubeClientProfile {
     supports_cookie: false,
 };
 
+#[allow(dead_code)]
 pub const TVHTML5_SIMPLY: YouTubeClientProfile = YouTubeClientProfile {
     key: "TVHTML5_SIMPLY",
     client_name: "TVHTML5_SIMPLY",
@@ -148,13 +153,8 @@ pub const TVHTML5_SIMPLY: YouTubeClientProfile = YouTubeClientProfile {
 };
 
 pub const PLAYBACK_FALLBACK_CLIENTS: &[YouTubeClientProfile] = &[
-    ANDROID_VR_1_65_10,
-    ANDROID_VR_1_61_48,
-    ANDROID_VR_1_43_32,
-    ANDROID_VR_NO_AUTH,
     VISIONOS,
-    IOS,
-    TVHTML5_SIMPLY,
+    ANDROID_VR_1_65_10,
 ];
 
 impl YouTubeClientProfile {
