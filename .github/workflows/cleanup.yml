@@ -27,7 +27,7 @@ jobs:
           import subprocess
           import sys
 
-          APP_SOURCE_DIRECTORY = Path("app/src")
+          APP_SOURCE_DIRECTORY = Path("android/app/src")
           EXCLUDED_DIRECTORIES = {".git", ".gradle", "build"}
           STRING_RESOURCE_PATTERN = re.compile(
               r"<!--.*?-->|"
@@ -675,7 +675,7 @@ jobs:
           import subprocess
           import sys
 
-          DRAWABLE_DIRECTORY = Path("app/src/main/res/drawable")
+          DRAWABLE_DIRECTORY = Path("android/app/src/main/res/drawable")
           DRAWABLE_REFERENCE_PATTERN = re.compile(
               rb"(?:\bR\.drawable\.|@(?:[a-zA-Z0-9_.]+:)?drawable/)"
               rb"(?P<name>[a-z][a-z0-9_]*)"

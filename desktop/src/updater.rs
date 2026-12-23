@@ -1,0 +1,422 @@
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const REPO_OWNER: &str = "Moonligh-arch";
+pub const REPO_NAME: &str = "ArchiveTune";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Moonligh-arch/ArchiveTune/releases";
+
+#[derive(Clone, Debug)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub name: String,
+    pub body: String,
+    pub html_url: String,
+    pub published_at: String,
+    pub download_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateCheckResult {
+    UpToDate {
+        current: String,
+        latest: Option<String>,
+    },
+    UpdateAvailable(ReleaseInfo),
+    NoDesktopReleaseYet,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: String,
+    html_url: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+/// Parses a tag or version string such as `desktop-v0.2.1`, `v0.2.0`, or `0.3`
+/// into `(major, minor, patch)`.
+pub fn parse_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut s = raw.trim();
+    for prefix in ["desktop-v", "desktop-", "v", "V"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let core = s.split(['-', '+']).next()?.trim();
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = if parts.len() == 3 {
+        parts[2].parse::<u64>().ok()?
+    } else {
+        0
+    };
+    Some((major, minor, patch))
+}
+
+pub fn is_newer(remote: &str, current: &str) -> bool {
+    match (parse_version(remote), parse_version(current)) {
+        (Some(r), Some(c)) => r > c,
+        _ => false,
+    }
+}
+
+fn select_windows_exe_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    let exe_assets: Vec<&GhAsset> = assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        .collect();
+    if exe_assets.is_empty() {
+        return None;
+    }
+    if let Some(best) = exe_assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains("desktop") && lower.contains("windows")
+    }) {
+        return Some(*best);
+    }
+    if let Some(desk) = exe_assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().contains("desktop"))
+    {
+        return Some(*desk);
+    }
+    exe_assets.into_iter().next()
+}
+
+pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResult, String> {
+    let api_url = format!(
+        "https://api.github.com/repos/{}/{}/releases?per_page=20",
+        REPO_OWNER, REPO_NAME
+    );
+    let resp = http
+        .get(&api_url)
+        .header("User-Agent", format!("ArchiveTune-Desktop/{}", CURRENT_VERSION))
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(UpdateCheckResult::NoDesktopReleaseYet);
+    }
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        return Err("GitHub API rate limit reached. Try again later or open Releases page.".into());
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub API error: HTTP {}", status));
+    }
+
+    let releases: Vec<GhRelease> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GitHub release payload: {}", e))?;
+
+    let mut best: Option<((u64, u64, u64), String, GhRelease)> = None;
+    for r in releases {
+        if r.draft {
+            continue;
+        }
+        let is_desktop = r.tag_name.to_ascii_lowercase().starts_with("desktop")
+            || select_windows_exe_asset(&r.assets).is_some();
+        if !is_desktop {
+            continue;
+        }
+        let parsed = parse_version(&r.tag_name).or_else(|| parse_version(&r.name));
+        let Some(ver_tuple) = parsed else {
+            continue;
+        };
+        let ver_str = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
+        let replace = match &best {
+            None => true,
+            Some((best_ver, _, _)) => ver_tuple > *best_ver,
+        };
+        if replace {
+            best = Some((ver_tuple, ver_str, r));
+        }
+    }
+
+    let Some((_, best_ver, rel)) = best else {
+        return Ok(UpdateCheckResult::NoDesktopReleaseYet);
+    };
+
+    if is_newer(&best_ver, CURRENT_VERSION) {
+        let asset = select_windows_exe_asset(&rel.assets);
+        let info = ReleaseInfo {
+            tag: rel.tag_name.clone(),
+            version: best_ver,
+            name: if rel.name.trim().is_empty() {
+                rel.tag_name
+            } else {
+                rel.name
+            },
+            body: rel.body,
+            html_url: rel.html_url,
+            published_at: rel.published_at,
+            download_url: asset.map(|a| a.browser_download_url.clone()),
+            asset_name: asset.map(|a| a.name.clone()),
+            asset_size: asset.map(|a| a.size).unwrap_or(0),
+        };
+        Ok(UpdateCheckResult::UpdateAvailable(info))
+    } else {
+        Ok(UpdateCheckResult::UpToDate {
+            current: CURRENT_VERSION.to_string(),
+            latest: Some(best_ver),
+        })
+    }
+}
+
+pub async fn download_update_exe(
+    http: &reqwest::Client,
+    info: &ReleaseInfo,
+    progress: Arc<Mutex<(u64, u64)>>,
+) -> Result<PathBuf, String> {
+    let url = info
+        .download_url
+        .as_deref()
+        .ok_or_else(|| "No Windows .exe asset attached to this release".to_string())?;
+
+    let dest = std::env::temp_dir().join(format!("ArchiveTune-Desktop-update-{}.exe", info.version));
+    let _ = std::fs::remove_file(&dest);
+
+    let resp = http
+        .get(url)
+        .header("User-Agent", format!("ArchiveTune-Desktop/{}", CURRENT_VERSION))
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Download failed: HTTP {}", resp.status()));
+    }
+
+    let total = resp.content_length().unwrap_or(info.asset_size);
+    if let Ok(mut g) = progress.lock() {
+        *g = (0, total);
+    }
+
+    let mut file = tokio::fs::File::create(&dest)
+        .await
+        .map_err(|e| format!("Failed to create temp update file: {}", e))?;
+
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&dest);
+                return Err(format!("Stream error while downloading update: {}", e));
+            }
+        };
+        if let Err(e) = file.write_all(&chunk).await {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err(format!("Failed writing update file: {}", e));
+        }
+        downloaded += chunk.len() as u64;
+        if let Ok(mut g) = progress.lock() {
+            *g = (downloaded, total.max(downloaded));
+        }
+    }
+
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("Failed flushing update file: {}", e));
+    }
+    drop(file);
+
+    if downloaded < 100_000 {
+        let _ = std::fs::remove_file(&dest);
+        return Err("Downloaded update file is unexpectedly small (< 100 KB)".into());
+    }
+    if info.asset_size > 0 && downloaded != info.asset_size {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!(
+            "Downloaded size mismatch ({} of {} bytes)",
+            downloaded, info.asset_size
+        ));
+    }
+
+    let mut magic = [0u8; 2];
+    let mut f = std::fs::File::open(&dest).map_err(|e| e.to_string())?;
+    if f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+        drop(f);
+        let _ = std::fs::remove_file(&dest);
+        return Err("Downloaded file is not a valid Windows executable".into());
+    }
+
+    Ok(dest)
+}
+
+pub fn is_dev_build() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\target\\debug\\"))
+        .unwrap_or(false)
+}
+
+pub fn cleanup_old_binary() {
+    if let Ok(cur_exe) = std::env::current_exe() {
+        let mut old_os = cur_exe.into_os_string();
+        old_os.push(".old");
+        let old_path = PathBuf::from(old_os);
+        if old_path.exists() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+}
+
+pub fn launch_self_replace_and_restart(new_exe: &Path) -> Result<(), String> {
+    let cur_exe = std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {}", e))?;
+    let mut backup_os = cur_exe.as_os_str().to_os_string();
+    backup_os.push(".old");
+    let backup_exe = PathBuf::from(backup_os);
+    let pid = std::process::id();
+
+    let script_path = std::env::temp_dir().join("archivetune_updater.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         set \"PID={pid}\"\r\n\
+         set \"OLD={old}\"\r\n\
+         set \"NEW={new}\"\r\n\
+         set \"BAK={bak}\"\r\n\
+         set /a RETRIES=0\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
+         if not errorlevel 1 (\r\n\
+             set /a RETRIES+=1\r\n\
+             if %RETRIES% GTR 40 goto replace\r\n\
+             ping 127.0.0.1 -n 2 >NUL\r\n\
+             goto waitloop\r\n\
+         )\r\n\
+         :replace\r\n\
+         if exist \"%BAK%\" del /F /Q \"%BAK%\" >NUL 2>&1\r\n\
+         move /Y \"%OLD%\" \"%BAK%\" >NUL 2>&1\r\n\
+         move /Y \"%NEW%\" \"%OLD%\" >NUL 2>&1\r\n\
+         if errorlevel 1 (\r\n\
+             if exist \"%BAK%\" move /Y \"%BAK%\" \"%OLD%\" >NUL 2>&1\r\n\
+             goto cleanup\r\n\
+         )\r\n\
+         start \"\" \"%OLD%\"\r\n\
+         :cleanup\r\n\
+         del /F /Q \"%~f0\" >NUL 2>&1\r\n",
+        pid = pid,
+        old = cur_exe.display(),
+        new = new_exe.display(),
+        bak = backup_exe.display()
+    );
+
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("Failed writing updater helper script: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd")
+            .args(["/C", &script_path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed launching updater script: {}", e))?;
+    }
+
+    Ok(())
+}
+
+pub fn open_url_in_browser(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_version_handles_desktop_and_v_tags() {
+        assert_eq!(parse_version("desktop-v0.2.1"), Some((0, 2, 1)));
+        assert_eq!(parse_version("desktop-1.4.0-beta.1"), Some((1, 4, 0)));
+        assert_eq!(parse_version("v0.2.0"), Some((0, 2, 0)));
+        assert_eq!(parse_version("2.5"), Some((2, 5, 0)));
+        assert_eq!(parse_version("invalid"), None);
+    }
+
+    #[test]
+    fn is_newer_compares_semver_correctly() {
+        assert!(is_newer("desktop-v0.2.1", "0.2.0"));
+        assert!(is_newer("v0.3.0", "0.2.9"));
+        assert!(is_newer("1.0.0", "0.9.9"));
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.1.9", "0.2.0"));
+    }
+
+    #[test]
+    fn select_windows_exe_prefers_desktop_exe() {
+        let assets = vec![
+            GhAsset {
+                name: "app-gms-universal.apk".into(),
+                browser_download_url: "https://example.com/app.apk".into(),
+                size: 100,
+            },
+            GhAsset {
+                name: "helper.exe".into(),
+                browser_download_url: "https://example.com/helper.exe".into(),
+                size: 200,
+            },
+            GhAsset {
+                name: "ArchiveTune-Desktop-v0.3.0-windows-x64.exe".into(),
+                browser_download_url: "https://example.com/desktop.exe".into(),
+                size: 300,
+            },
+        ];
+        let picked = select_windows_exe_asset(&assets).unwrap();
+        assert_eq!(picked.name, "ArchiveTune-Desktop-v0.3.0-windows-x64.exe");
+    }
+}

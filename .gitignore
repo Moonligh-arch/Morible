@@ -95,7 +95,7 @@ output-metadata.json
 # Binary files and core dumps
 core
 core.*
-!/core/
+!/android/core/
 *.so
 *.bin
 /.trae
@@ -117,3 +117,7 @@ core.*
 /.codexignore
 /android_resource_cleaner.py
 /module-providers
+
+# Desktop (Rust)
+desktop/target/
+graphify-out/

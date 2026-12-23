@@ -53,7 +53,7 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body || '' }}
           REPOSITORY: ${{ github.repository }}
           DUPLICATE_SIMILARITY_THRESHOLD: ${{ vars.DUPLICATE_SIMILARITY_THRESHOLD }}
-        run: python duplicate_checker.py "$ISSUE_TITLE" "$ISSUE_BODY" "$REPOSITORY"
+        run: python android/duplicate_checker.py "$ISSUE_TITLE" "$ISSUE_BODY" "$REPOSITORY"
 
       - name: Check requested issue or scan all open issues
         if: github.event_name == 'workflow_dispatch'
@@ -62,4 +62,4 @@ jobs:
           GITHUB_ISSUE_NUMBER: ${{ inputs.issue_number }}
           REPOSITORY: ${{ github.repository }}
           DUPLICATE_SIMILARITY_THRESHOLD: ${{ vars.DUPLICATE_SIMILARITY_THRESHOLD }}
-        run: python duplicate_checker.py --manual "$REPOSITORY"
+        run: python android/duplicate_checker.py --manual "$REPOSITORY"
