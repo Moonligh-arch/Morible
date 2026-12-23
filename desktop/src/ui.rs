@@ -1,4 +1,4 @@
-use crate::audio::{AudioEngine, EQ_LABELS};
+use crate::audio::{self, AudioEngine, EQ_LABELS};
 use crate::db::{
     Db, DownloadRecord, PlaylistSummary, StoredTrack, TasteProfile, VerifiedDownload,
 };
@@ -113,6 +113,10 @@ enum BgEvent {
         manual: bool,
     },
     UpdateDownloaded(Result<PathBuf, String>),
+    AudioDeviceProbed {
+        target: Option<String>,
+    },
+    AudioDevicesListed(Vec<String>),
 }
 
 struct TexEntry {
@@ -172,7 +176,7 @@ impl TexCache {
     }
 }
 
-pub struct ArchiveTuneApp {
+pub struct MoribleApp {
     rt: tokio::runtime::Handle,
     http: reqwest::Client,
     db: Arc<Db>,
@@ -265,10 +269,14 @@ pub struct ArchiveTuneApp {
 
     audio_devices: Vec<String>,
     last_audio_poll: Instant,
+    audio_probe_inflight: bool,
     modal_was_open: bool,
+    cached_download_dir: String,
+    cached_taste_counts: (i64, i64),
+    volume_dirty: bool,
 }
 
-impl ArchiveTuneApp {
+impl MoribleApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         rt: tokio::runtime::Handle,
@@ -296,6 +304,12 @@ impl ArchiveTuneApp {
             .and_then(|s| serde_json::from_str::<[f32; 5]>(s).ok())
             .unwrap_or([0.0; 5]);
         audio.set_eq_gains(&eq_gains);
+        let volume = settings
+            .get("volume")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.85)
+            .clamp(0.0, 1.0);
+        audio.set_volume(volume);
         if let Some(pref_dev) = settings
             .get("audio_output_device")
             .map(|s| s.trim())
@@ -303,7 +317,14 @@ impl ArchiveTuneApp {
         {
             let _ = audio.set_preferred_device(Some(pref_dev.to_string()));
         }
-        let audio_devices = AudioEngine::list_output_devices();
+        let cached_download_dir = db
+            .get_download_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| download_dir_input.clone());
+        let cached_taste_counts = db
+            .get_taste_profile()
+            .map(|t| (t.total_likes, t.total_plays))
+            .unwrap_or((0, 0));
 
         let liked_list = db.list_liked().unwrap_or_default();
         let liked_ids = liked_list.iter().map(|t| t.video_id.clone()).collect();
@@ -367,7 +388,7 @@ impl ArchiveTuneApp {
             stream_load_pct: Arc::new(AtomicU8::new(0)),
             shuffle: false,
             repeat: RepeatMode::Off,
-            volume: 0.85,
+            volume,
             autoplay_inflight: false,
             lyrics: None,
             lyrics_loading: false,
@@ -390,10 +411,19 @@ impl ArchiveTuneApp {
             available_update: None,
             update_banner_dismissed: false,
             downloaded_update_path: None,
-            audio_devices,
+            audio_devices: Vec::new(),
             last_audio_poll: Instant::now(),
+            audio_probe_inflight: false,
             modal_was_open: false,
+            cached_download_dir,
+            cached_taste_counts,
+            volume_dirty: false,
         };
+        let tx_dev = app.tx.clone();
+        app.rt.spawn_blocking(move || {
+            let list = AudioEngine::list_output_devices();
+            let _ = tx_dev.send(BgEvent::AudioDevicesListed(list));
+        });
         app.refresh_home();
         if app.bool_setting("auto_check_updates", true) {
             app.check_for_updates(false);
@@ -441,6 +471,9 @@ impl ArchiveTuneApp {
         self.history_list = self.db.list_history(80).unwrap_or_default();
         self.playlists = self.db.list_playlists().unwrap_or_default();
         self.downloads = self.db.list_downloads().unwrap_or_default();
+        if let Ok(t) = self.db.get_taste_profile() {
+            self.cached_taste_counts = (t.total_likes, t.total_plays);
+        }
     }
 
     fn refresh_home(&mut self) {
@@ -605,6 +638,7 @@ impl ArchiveTuneApp {
 
         let _ = self.db.record_history(&track_to_stored(&track));
         self.history_list = self.db.list_history(80).unwrap_or_default();
+        self.cached_taste_counts.1 += 1;
 
         // Update dynamic seed if cached
         if self.bool_setting("dynamic_color", true) {
@@ -674,10 +708,18 @@ impl ArchiveTuneApp {
                 }
             } else if let Ok(Some(dl)) = db.get_download(&vid) {
                 let p = PathBuf::from(&dl.file_path);
-                if p.is_file() {
+                let sidecar = p.with_extension("m4a");
+                let audio_path = if dl.media_type == "video" && sidecar.is_file() {
+                    Some(sidecar)
+                } else if p.is_file() {
+                    Some(p)
+                } else {
+                    None
+                };
+                if let Some(ap) = audio_path {
                     let _ = tx2.send(BgEvent::MediaReady {
                         video_id: vid,
-                        audio_path: p,
+                        audio_path: ap,
                         video_path: None,
                         seq,
                     });
@@ -689,7 +731,7 @@ impl ArchiveTuneApp {
             if !want_video {
                 let cache_path = cache_dir.join(format!("{}_a.m4a", vid));
                 if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 16_000) {
-                    prune_stream_cache(&cache_path);
+                    prune_stream_cache(&[&cache_path]);
                     let _ = tx2.send(BgEvent::MediaReady {
                         video_id: vid,
                         audio_path: cache_path,
@@ -730,7 +772,7 @@ impl ArchiveTuneApp {
                     let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
                     return;
                 }
-                prune_stream_cache(&cache_path);
+                prune_stream_cache(&[&cache_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
                     audio_path: cache_path,
@@ -742,7 +784,7 @@ impl ArchiveTuneApp {
 
             let mux_path = cache_dir.join(format!("{}_v.mp4", vid));
             if mux_path.is_file() && std::fs::metadata(&mux_path).is_ok_and(|m| m.len() > 16_000) {
-                prune_stream_cache(&mux_path);
+                prune_stream_cache(&[&mux_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
                     audio_path: mux_path.clone(),
@@ -759,7 +801,7 @@ impl ArchiveTuneApp {
                 && std::fs::metadata(&va_path).is_ok_and(|m| m.len() > 16_000)
                 && std::fs::metadata(&vv_path).is_ok_and(|m| m.len() > 16_000)
             {
-                prune_stream_cache(&vv_path);
+                prune_stream_cache(&[&va_path, &vv_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
                     audio_path: va_path,
@@ -827,10 +869,14 @@ impl ArchiveTuneApp {
                 );
 
                 if let Err(e) = tokio::try_join!(f_aud, f_vid) {
+                    let _ = std::fs::remove_file(&va_path);
+                    let _ = std::fs::remove_file(&vv_path);
+                    let _ = std::fs::remove_file(&va_tmp);
+                    let _ = std::fs::remove_file(&vv_tmp);
                     let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
                     return;
                 }
-                prune_stream_cache(&vv_path);
+                prune_stream_cache(&[&va_path, &vv_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
                     audio_path: va_path,
@@ -858,7 +904,7 @@ impl ArchiveTuneApp {
                     let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
                     return;
                 }
-                prune_stream_cache(&mux_path);
+                prune_stream_cache(&[&mux_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
                     audio_path: mux_path.clone(),
@@ -975,6 +1021,7 @@ impl ArchiveTuneApp {
                     self.notify(format!("Removed like for \"{}\"", track.title));
                 }
                 self.liked_list = self.db.list_liked().unwrap_or_default();
+                self.cached_taste_counts.0 = self.liked_list.len() as i64;
             }
             Err(e) => self.notify(format!("Like error: {}", e)),
         }
@@ -1245,6 +1292,23 @@ impl ArchiveTuneApp {
                             self.notify(format!("Update download failed: {}", e));
                         }
                     }
+                }
+                BgEvent::AudioDeviceProbed { target } => {
+                    self.audio_probe_inflight = false;
+                    if target != self.audio.active_device_name() {
+                        if let Some(dev) = self.audio.sync_to_target_device(target.as_deref()) {
+                            self.video.seek(self.audio.position());
+                            self.notify(format!("Audio output: {}", dev));
+                            let tx_dev = self.tx.clone();
+                            self.rt.spawn_blocking(move || {
+                                let list = AudioEngine::list_output_devices();
+                                let _ = tx_dev.send(BgEvent::AudioDevicesListed(list));
+                            });
+                        }
+                    }
+                }
+                BgEvent::AudioDevicesListed(list) => {
+                    self.audio_devices = list;
                 }
             }
         }
@@ -1820,6 +1884,7 @@ impl ArchiveTuneApp {
                 {
                     let _ = self.db.clear_history();
                     self.history_list.clear();
+                    self.cached_taste_counts.1 = 0;
                 }
             });
         });
@@ -2119,7 +2184,7 @@ impl ArchiveTuneApp {
 
     fn render_downloads(&mut self, ui: &mut Ui) {
         let tokens = self.tokens;
-        let dl_dir = self.db.get_download_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let dl_dir = self.cached_download_dir.clone();
         let audio_count = self.downloads.iter().filter(|d| d.media_type != "video").count();
         let video_count = self.downloads.iter().filter(|d| d.media_type == "video").count();
         let total_mb: f64 = self.downloads.iter().map(|d| d.size_bytes.max(0) as f64).sum::<f64>() / (1024.0 * 1024.0);
@@ -2530,12 +2595,15 @@ impl ArchiveTuneApp {
                     }
                 }
                 if m3_button(ui, "Refresh Devices", false, &tokens).clicked() {
-                    self.audio_devices = AudioEngine::list_output_devices();
-                    if let Some(dev) = self.audio.check_and_sync_device() {
-                        self.notify(format!("Audio output: {}", dev));
-                    } else {
-                        self.notify(format!("Found {} audio device(s)", self.audio_devices.len()));
-                    }
+                    let tx_dev = self.tx.clone();
+                    let pref = self.audio.preferred_device_name();
+                    self.rt.spawn_blocking(move || {
+                        let list = AudioEngine::list_output_devices();
+                        let _ = tx_dev.send(BgEvent::AudioDevicesListed(list));
+                        let target = audio::probe_target_device_name(pref.as_deref());
+                        let _ = tx_dev.send(BgEvent::AudioDeviceProbed { target });
+                    });
+                    self.notify("Scanning audio devices...");
                 }
             });
             m3_setting_divider(ui, &tokens);
@@ -2655,7 +2723,9 @@ impl ArchiveTuneApp {
                     let clean = self.download_dir_input.trim().to_string();
                     if !clean.is_empty() {
                         self.save_setting("download_dir", &clean);
-                        let _ = self.db.get_download_dir();
+                        if let Ok(p) = self.db.get_download_dir() {
+                            self.cached_download_dir = p.to_string_lossy().to_string();
+                        }
                         self.notify("Download folder updated");
                     }
                 }
@@ -2674,15 +2744,13 @@ impl ArchiveTuneApp {
 
         // 4. Taste Profile & Account
         card(ui, "Taste Profile & Account", &mut |ui| {
-            if let Ok(taste) = self.db.get_taste_profile() {
-                ui.label(
-                    RichText::new(format!(
-                        "Likes: {}  •  Total Plays: {}",
-                        taste.total_likes, taste.total_plays
-                    ))
-                    .size(14.0),
-                );
-            }
+            ui.label(
+                RichText::new(format!(
+                    "Likes: {}  •  Total Plays: {}",
+                    self.cached_taste_counts.0, self.cached_taste_counts.1
+                ))
+                .size(14.0),
+            );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if m3_button(ui, "Reset Dislikes", false, &tokens).clicked() {
@@ -2692,6 +2760,7 @@ impl ArchiveTuneApp {
                 if m3_button(ui, "Clear History", false, &tokens).clicked() {
                     let _ = self.db.clear_history();
                     self.history_list.clear();
+                    self.cached_taste_counts.1 = 0;
                     self.notify("History cleared");
                 }
             });
@@ -2968,6 +3037,7 @@ impl ArchiveTuneApp {
                         }
                         if m3_volume_slider(ui, &mut self.volume, 88.0, &tokens) {
                             self.audio.set_volume(self.volume);
+                            self.volume_dirty = true;
                         }
                         let vol_r = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover()).0;
                         paint_icon(ui.painter(), vol_r, IconKind::Volume, tokens.on_surface_variant);
@@ -3337,7 +3407,11 @@ impl ArchiveTuneApp {
             if frame.seq != self.video_last_seq {
                 self.video_last_seq = frame.seq;
                 let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-                self.video_tex = Some(ctx.load_texture("active_video_frame", img, TextureOptions::LINEAR));
+                if let Some(ref mut tex) = self.video_tex {
+                    tex.set(img, TextureOptions::LINEAR);
+                } else {
+                    self.video_tex = Some(ctx.load_texture("active_video_frame", img, TextureOptions::LINEAR));
+                }
             }
         }
 
@@ -3617,14 +3691,21 @@ impl ArchiveTuneApp {
     }
 }
 
-impl eframe::App for ArchiveTuneApp {
+impl eframe::App for MoribleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_audio_poll.elapsed() >= Duration::from_millis(1500) {
+        if !self.audio_probe_inflight && self.last_audio_poll.elapsed() >= Duration::from_secs(3) {
             self.last_audio_poll = Instant::now();
-            if let Some(dev) = self.audio.check_and_sync_device() {
-                self.audio_devices = AudioEngine::list_output_devices();
-                self.notify(format!("Audio output: {}", dev));
-            }
+            self.audio_probe_inflight = true;
+            let pref = self.audio.preferred_device_name();
+            let tx = self.tx.clone();
+            self.rt.spawn_blocking(move || {
+                let target = audio::probe_target_device_name(pref.as_deref());
+                let _ = tx.send(BgEvent::AudioDeviceProbed { target });
+            });
+        }
+        if self.volume_dirty && !ctx.input(|i| i.pointer.any_down()) {
+            self.volume_dirty = false;
+            self.save_setting("volume", &format!("{:.2}", self.volume));
         }
         self.video.sync_playback(
             self.audio.position().as_millis() as i64,
@@ -3663,10 +3744,14 @@ impl eframe::App for ArchiveTuneApp {
             || !self.tex_cache.pending.is_empty()
             || self.toast.is_some();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !minimized && (playing || self.media_loading || any_dl_active || self.update_downloading) {
+        let high_fps = (playing && (self.np_open || self.video_mode))
+            || self.media_loading
+            || any_dl_active
+            || self.update_downloading;
+        if !minimized && high_fps {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if !minimized && any_async {
-            ctx.request_repaint_after(Duration::from_millis(200));
+        } else if !minimized && (playing || any_async) {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
@@ -3910,6 +3995,7 @@ impl eframe::App for ArchiveTuneApp {
             if Instant::now() < until {
                 let y_off = if self.np_open { -24.0 } else { -98.0 };
                 egui::Area::new(egui::Id::new("toast_area"))
+                    .order(egui::Order::Tooltip)
                     .anchor(Align2::CENTER_BOTTOM, vec2(0.0, y_off))
                     .show(ctx, |ui| {
                         Frame::NONE

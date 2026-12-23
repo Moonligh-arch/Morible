@@ -207,7 +207,13 @@ async fn download_inner(
                     report_comb(&track.video_id, &track.title, dl_v2.load(Ordering::Relaxed), downloaded);
                 },
             );
-            tokio::try_join!(f_vid, f_aud)?;
+            if let Err(e) = tokio::try_join!(f_vid, f_aud) {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                let _ = tokio::fs::remove_file(&sidecar_path).await;
+                let _ = tokio::fs::remove_file(&sidecar_tmp).await;
+                return Err(e);
+            }
             let sz = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0)
                 + std::fs::metadata(&sidecar_path).map(|m| m.len() as i64).unwrap_or(0);
             (sz, video_s.mime_type)
@@ -428,7 +434,7 @@ pub fn stream_cache_dir() -> PathBuf {
     dir
 }
 
-pub fn prune_stream_cache(keep_file: &Path) {
+pub fn prune_stream_cache(keep_files: &[&Path]) {
     let dir = stream_cache_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -437,7 +443,7 @@ pub fn prune_stream_cache(keep_file: &Path) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p == keep_file || !p.is_file() {
+            if keep_files.iter().any(|k| *k == p.as_path()) || !p.is_file() {
                 return None;
             }
             let modified = e.metadata().ok()?.modified().ok()?;

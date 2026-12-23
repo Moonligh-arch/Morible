@@ -56,6 +56,7 @@ impl VideoDecoder {
             let mut stride: i32 = 0;
             let mut seq: u64 = 0;
             let mut next_frame: Option<(i64, Vec<u8>)> = None;
+            let mut skipped_frames: u32 = 0;
 
             loop {
                 while let Ok(cmd) = rx.try_recv() {
@@ -63,6 +64,7 @@ impl VideoDecoder {
                         VideoCmd::Load(path) => {
                             reader = None;
                             next_frame = None;
+                            skipped_frames = 0;
                             if let Ok(mut g) = latest_bg.lock() {
                                 *g = None;
                             }
@@ -136,10 +138,26 @@ impl VideoDecoder {
                         std::thread::sleep(Duration::from_millis((diff.min(30)) as u64));
                         continue;
                     }
-                    if diff < -350 {
+                    if diff < -2000 {
                         next_frame = None;
+                        skipped_frames = 0;
+                        let pos_100ns = (audio_ms.max(0)) * 10_000;
+                        let prop = PROPVARIANT::from(pos_100ns);
+                        unsafe {
+                            let _ = r.SetCurrentPosition(&windows::core::GUID::zeroed(), &prop);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                         continue;
                     }
+                    if diff < -350 {
+                        next_frame = None;
+                        skipped_frames += 1;
+                        if skipped_frames % 4 == 0 {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        continue;
+                    }
+                    skipped_frames = 0;
                     if let Some((_, rgba)) = next_frame.take() {
                         seq += 1;
                         if let Ok(mut g) = latest_bg.lock() {

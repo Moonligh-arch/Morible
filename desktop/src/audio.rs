@@ -403,12 +403,24 @@ impl Source for SymphoniaFileSource {
     }
 }
 
-fn default_output_device_name() -> Option<String> {
+pub fn default_output_device_name() -> Option<String> {
     rodio::cpal::default_host()
         .default_output_device()
         .and_then(|d| d.name().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Resolves the target output device name cleanly for background polling.
+/// Avoids enumerating all Windows audio endpoints unless a specific preferred device is configured.
+pub fn probe_target_device_name(preferred: Option<&str>) -> Option<String> {
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let available = AudioEngine::list_output_devices();
+        if available.iter().any(|d| d == pref) {
+            return Some(pref.to_string());
+        }
+    }
+    default_output_device_name()
 }
 
 fn open_output_for(
@@ -518,17 +530,12 @@ impl AudioEngine {
 
     pub fn check_and_sync_device(&self) -> Option<String> {
         let preferred = self.preferred_device_name();
-        let available = Self::list_output_devices();
-        let target = if let Some(ref pref) = preferred {
-            if available.iter().any(|d| d == pref) {
-                Some(pref.clone())
-            } else {
-                default_output_device_name()
-            }
-        } else {
-            default_output_device_name()
-        };
+        let target = probe_target_device_name(preferred.as_deref());
+        self.sync_to_target_device(target.as_deref())
+    }
 
+    pub fn sync_to_target_device(&self, target: Option<&str>) -> Option<String> {
+        let preferred = self.preferred_device_name();
         let active = self.active_device_name();
         let has_output = self
             .output
@@ -536,7 +543,7 @@ impl AudioEngine {
             .map(|g| g.is_some())
             .unwrap_or(false);
 
-        if has_output && target == active {
+        if has_output && target == active.as_deref() {
             return None;
         }
 
@@ -760,8 +767,9 @@ impl AudioEngine {
     }
 
     pub fn is_finished(&self) -> bool {
+        let has_output = self.output.lock().map(|g| g.is_some()).unwrap_or(false);
         let has = self.has_track.lock().map(|h| *h).unwrap_or(false);
-        if !has {
+        if !has || !has_output {
             return false;
         }
         if let Ok(guard) = self.sink.lock() {
@@ -780,6 +788,7 @@ mod tests {
     #[test]
     fn list_output_devices_does_not_panic_and_eq_clamps() {
         let _devices = AudioEngine::list_output_devices();
+        let _default_target = probe_target_device_name(None);
         if let Ok(engine) = AudioEngine::new() {
             engine.set_eq_gains(&[20.0, -25.0, 3.5, 0.0, 10.0]);
             assert_eq!(engine.gains[0].load(Ordering::Relaxed), 120);

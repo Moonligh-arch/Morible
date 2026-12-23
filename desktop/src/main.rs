@@ -19,7 +19,7 @@ use innertube::InnerTubeClient;
 use stream::StreamResolver;
 use std::sync::Arc;
 use std::time::Duration;
-use ui::ArchiveTuneApp;
+use ui::MoribleApp;
 
 fn load_app_icon() -> Option<egui::IconData> {
     let bytes = include_bytes!("../assets/icon.png");
@@ -70,8 +70,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Morible Desktop",
         options,
-        Box::new(move |cc| {
-            Ok(Box::new(ArchiveTuneApp::new(
+                Box::new(move |cc| {
+            Ok(Box::new(MoribleApp::new(
                 cc,
                 rt_handle,
                 http,
