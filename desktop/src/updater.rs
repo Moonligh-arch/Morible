@@ -8,8 +8,8 @@ use tokio::io::AsyncWriteExt;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REPO_OWNER: &str = "Moonligh-arch";
-pub const REPO_NAME: &str = "ArchiveTune";
-pub const RELEASES_PAGE_URL: &str = "https://github.com/Moonligh-arch/ArchiveTune/releases";
+pub const REPO_NAME: &str = "Morible";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Moonligh-arch/Morible/releases";
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -119,7 +119,7 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
     );
     let resp = http
         .get(&api_url)
-        .header("User-Agent", format!("ArchiveTune-Desktop/{}", CURRENT_VERSION))
+        .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(12))
         .send()
@@ -206,12 +206,12 @@ pub async fn download_update_exe(
         .as_deref()
         .ok_or_else(|| "No Windows .exe asset attached to this release".to_string())?;
 
-    let dest = std::env::temp_dir().join(format!("ArchiveTune-Desktop-update-{}.exe", info.version));
+    let dest = std::env::temp_dir().join(format!("Morible-Desktop-update-{}.exe", info.version));
     let _ = std::fs::remove_file(&dest);
 
     let resp = http
         .get(url)
-        .header("User-Agent", format!("ArchiveTune-Desktop/{}", CURRENT_VERSION))
+        .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
         .timeout(Duration::from_secs(300))
         .send()
         .await
@@ -310,7 +310,7 @@ pub fn launch_self_replace_and_restart(new_exe: &Path) -> Result<(), String> {
     let backup_exe = PathBuf::from(backup_os);
     let pid = std::process::id();
 
-    let script_path = std::env::temp_dir().join("archivetune_updater.cmd");
+    let script_path = std::env::temp_dir().join("morible_updater.cmd");
     let script = format!(
         "@echo off\r\n\
          set \"PID={pid}\"\r\n\
@@ -411,12 +411,12 @@ mod tests {
                 size: 200,
             },
             GhAsset {
-                name: "ArchiveTune-Desktop-v0.3.0-windows-x64.exe".into(),
+                name: "Morible-Desktop-v0.3.0-windows-x64.exe".into(),
                 browser_download_url: "https://example.com/desktop.exe".into(),
                 size: 300,
             },
         ];
         let picked = select_windows_exe_asset(&assets).unwrap();
-        assert_eq!(picked.name, "ArchiveTune-Desktop-v0.3.0-windows-x64.exe");
+        assert_eq!(picked.name, "Morible-Desktop-v0.3.0-windows-x64.exe");
     }
 }

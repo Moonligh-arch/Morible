@@ -1,7 +1,7 @@
 use egui::Color32;
 use image::GenericImageView;
 
-pub const DEFAULT_SEED_RGB: [u8; 3] = [237, 85, 100]; // ArchiveTune #ED5564
+pub const DEFAULT_SEED_RGB: [u8; 3] = [237, 85, 100]; // Morible coral-rose #ED5564
 
 #[derive(Clone, Copy)]
 pub struct ThemeTokens {

@@ -423,7 +423,7 @@ fn set_progress(map: &DownloadProgressMap, item: DownloadProgress) {
 }
 
 pub fn stream_cache_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("archivetune-stream-cache");
+    let dir = std::env::temp_dir().join("morible-stream-cache");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

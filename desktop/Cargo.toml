@@ -1,7 +1,7 @@
 [package]
-name = "archivetune-desktop"
+name = "morible-desktop"
 version = "0.2.0"
-description = "Ultra-lightweight 100% Pure-Rust native desktop music and video player inspired by ArchiveTune"
+description = "Ultra-lightweight 100% Pure-Rust native Windows music and video player (Morible Desktop)"
 authors = ["Moonlight"]
 edition = "2021"
 

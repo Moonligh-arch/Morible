@@ -93,13 +93,13 @@ jobs:
           $outDir = "release_out"
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          $exeSrc = "desktop/target/release/archivetune-desktop.exe"
+          $exeSrc = "desktop/target/release/morible-desktop.exe"
           if (-not (Test-Path $exeSrc)) {
             throw "Release binary not found at $exeSrc"
           }
 
-          $exeName = "ArchiveTune-Desktop-v$($env:VERSION)-windows-x64.exe"
-          $zipName = "ArchiveTune-Desktop-v$($env:VERSION)-windows-x64.zip"
+          $exeName = "Morible-Desktop-v$($env:VERSION)-windows-x64.exe"
+          $zipName = "Morible-Desktop-v$($env:VERSION)-windows-x64.zip"
 
           Copy-Item $exeSrc "$outDir/$exeName" -Force
 
@@ -138,7 +138,7 @@ jobs:
           } else {
             $argsList = @(
               "release", "create", "$($env:TAG)",
-              "--title", "ArchiveTune Desktop v$($env:VERSION)",
+              "--title", "Morible Desktop v$($env:VERSION)",
               "--generate-notes"
             )
             if ($env:IS_PRERELEASE -eq "true") {

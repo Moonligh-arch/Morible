@@ -56,7 +56,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 780.0])
         .with_min_inner_size([900.0, 620.0])
-        .with_title("ArchiveTune Desktop");
+        .with_title("Morible Desktop");
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }
@@ -68,7 +68,7 @@ fn main() -> eframe::Result<()> {
 
     let rt_handle = rt.handle().clone();
     eframe::run_native(
-        "ArchiveTune Desktop",
+        "Morible Desktop",
         options,
         Box::new(move |cc| {
             Ok(Box::new(ArchiveTuneApp::new(

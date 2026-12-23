@@ -1171,7 +1171,7 @@ impl ArchiveTuneApp {
                             self.available_update = Some(info);
                             self.update_banner_dismissed = false;
                             self.update_status = Some(format!("Update available: v{}", ver));
-                            self.notify(format!("ArchiveTune Desktop v{} is available!", ver));
+                            self.notify(format!("Morible Desktop v{} is available!", ver));
                         }
                         Ok(UpdateCheckResult::UpToDate { current, latest }) => {
                             self.available_update = None;
@@ -2669,7 +2669,7 @@ impl ArchiveTuneApp {
         card(ui, "Updates & About", &mut |ui| {
             ui.label(
                 RichText::new(format!(
-                    "ArchiveTune Desktop v{}  •  100% Pure Rust",
+                    "Morible Desktop v{}  •  100% Pure Rust",
                     CURRENT_VERSION
                 ))
                 .size(14.0)
@@ -3592,7 +3592,7 @@ impl eframe::App for ArchiveTuneApp {
                         {
                             self.tab = self.prev_tab;
                         }
-                        ui.label(RichText::new("ArchiveTune").size(17.5).strong().color(tokens.primary));
+                        ui.label(RichText::new("Morible").size(17.5).strong().color(tokens.primary));
                         ui.add_space(12.0);
 
                         let pill_w = (ui.available_width() - 36.0).clamp(260.0, 520.0);
@@ -3766,7 +3766,7 @@ impl eframe::App for ArchiveTuneApp {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(format!(
-                                                "ArchiveTune Desktop v{} is available",
+                                                "Morible Desktop v{} is available",
                                                 info.version
                                             ))
                                             .size(13.5)

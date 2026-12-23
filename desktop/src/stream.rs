@@ -645,7 +645,7 @@ mod tests {
             .expect("resolve live VISIONOS audio stream");
         assert!(resolved.url.starts_with("https://"));
 
-        let dest = std::env::temp_dir().join("archivetune_test_e2e.m4a");
+        let dest = std::env::temp_dir().join("morible_test_e2e.m4a");
         let tmp = dest.with_extension("part");
         let _ = std::fs::remove_file(&dest);
         let _ = std::fs::remove_file(&tmp);

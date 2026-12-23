@@ -71,7 +71,7 @@ pub struct Db {
 pub fn app_data_dir() -> Result<PathBuf, String> {
     let base =
         dirs::data_local_dir().ok_or_else(|| "Cannot locate LOCALAPPDATA directory".to_string())?;
-    let dir = base.join("ArchiveTune-Desktop");
+    let dir = base.join("Morible-Desktop");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create app data dir: {}", e))?;
     Ok(dir)
 }
@@ -79,7 +79,7 @@ pub fn app_data_dir() -> Result<PathBuf, String> {
 pub fn default_download_dir() -> Result<PathBuf, String> {
     let dir = dirs::download_dir()
         .unwrap_or_else(|| app_data_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("ArchiveTune");
+        .join("Morible");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create downloads dir: {}", e))?;
     Ok(dir)
 }
@@ -93,7 +93,23 @@ fn now_unix() -> i64 {
 
 impl Db {
     pub fn open_default() -> Result<Self, String> {
-        let path = app_data_dir()?.join("archivetune.db");
+        let dir = app_data_dir()?;
+        let path = dir.join("morible.db");
+        if !path.exists() {
+            if let Some(base) = dirs::data_local_dir() {
+                let legacy_dir = base.join("ArchiveTune-Desktop");
+                let legacy_db = legacy_dir.join("archivetune.db");
+                if legacy_db.exists() {
+                    let _ = std::fs::copy(&legacy_db, &path);
+                    for suffix in ["-wal", "-shm"] {
+                        let leg_extra = legacy_dir.join(format!("archivetune.db{}", suffix));
+                        if leg_extra.exists() {
+                            let _ = std::fs::copy(&leg_extra, dir.join(format!("morible.db{}", suffix)));
+                        }
+                    }
+                }
+            }
+        }
         Self::open_at(&path)
     }
 
@@ -908,7 +924,7 @@ mod tests {
     #[test]
     fn sqlite_crud_roundtrip() {
         let mut path = std::env::temp_dir();
-        path.push(format!("archivetune_test_{}.db", std::process::id()));
+        path.push(format!("morible_test_{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let db = Db::open_at(&path).expect("open db");
