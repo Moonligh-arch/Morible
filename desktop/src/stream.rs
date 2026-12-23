@@ -24,6 +24,8 @@ pub struct ResolvedStream {
     pub client_key: String,
     pub expires_at_ms: u64,
     pub has_audio: bool,
+    #[serde(default)]
+    pub has_video: bool,
     pub resolved_video_id: String,
 }
 
@@ -103,6 +105,34 @@ impl StreamResolver {
 
     pub async fn resolve_video(&self, video_id: &str) -> Result<ResolvedStream, String> {
         self.resolve_kind(video_id, "video", true).await
+    }
+
+    pub fn invalidate(&self, video_id: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|(vid, _), _| vid != video_id);
+        }
+    }
+
+    pub async fn resolve_native_video_pair(
+        &self,
+        video_id: &str,
+        quality: &str,
+    ) -> Result<(ResolvedStream, Option<ResolvedStream>), String> {
+        let q_tag = if quality.eq_ignore_ascii_case("low") {
+            "low"
+        } else {
+            "high"
+        };
+        let audio = self.resolve(video_id, q_tag).await?;
+        if !audio.has_video {
+            return Err("Track has no native MP4 video".into());
+        }
+        let vs = self.resolve_video(video_id).await?;
+        if vs.has_audio {
+            Ok((vs, None))
+        } else {
+            Ok((audio, Some(vs)))
+        }
     }
 
     pub async fn resolve_with_fallback(
@@ -359,7 +389,17 @@ impl StreamResolver {
             return Err(format!("playability={} ({})", playability, reason));
         }
 
+        let mv_type = payload
+            .pointer("/videoDetails/musicVideoType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let is_art_track = mv_type == "MUSIC_VIDEO_TYPE_ATV";
+        let has_video = !is_art_track && pick_best_video_format(&payload).is_some();
+
         let format = if want_video {
+            if is_art_track {
+                return Err("track is audio-only art track".into());
+            }
             pick_best_video_format(&payload)
                 .ok_or_else(|| "no direct MP4 video format URL".to_string())?
         } else {
@@ -395,6 +435,7 @@ impl StreamResolver {
             client_key: client.key.to_string(),
             expires_at_ms,
             has_audio: format.has_audio,
+            has_video,
             resolved_video_id: video_id.to_string(),
         })
     }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
-const CHUNK_SIZE: u64 = 1024 * 1024; // 1 MB ranged chunks
+const CHUNK_SIZE: u64 = 2 * 1024 * 1024; // 2 MB ranged chunks
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -337,7 +337,7 @@ where
             let mut last_err = None;
             let mut chunk_bytes = None;
 
-            for attempt in 0..2 {
+            for attempt in 0..3 {
                 match async {
                     let resp = http
                         .get(url)
@@ -364,8 +364,9 @@ where
                     }
                     Err(e) => {
                         last_err = Some(e);
-                        if attempt == 0 {
-                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        if attempt < 2 {
+                            let delay_ms = if attempt == 0 { 300 } else { 900 };
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                         }
                     }
                 }

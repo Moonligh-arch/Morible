@@ -835,6 +835,15 @@ fn collect_search_items(val: &Value, tracks: &mut Vec<TrackItem>, cards: &mut Ve
                     .pointer("/onTap/watchEndpoint/videoId")
                     .and_then(Value::as_str)
                 {
+                    let mv_type = card_shelf
+                        .pointer("/onTap/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let sub_low = subtitle.to_ascii_lowercase();
+                    let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
+                        || mv_type == "MUSIC_VIDEO_TYPE_UGC"
+                        || sub_low.contains("video")
+                        || sub_low.contains("views");
                     tracks.push(TrackItem {
                         video_id: vid.to_string(),
                         title,
@@ -845,7 +854,7 @@ fn collect_search_items(val: &Value, tracks: &mut Vec<TrackItem>, cards: &mut Ve
                         thumbnail: thumb,
                         duration_secs: 0,
                         duration_text: String::new(),
-                        is_video: false,
+                        is_video,
                         is_autoplay: false,
                     });
                 } else if let Some(bid) = card_shelf
@@ -1001,6 +1010,13 @@ fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
                     let duration_text = runs_text(r.get("lengthText"));
                     let duration_secs = parse_duration_secs(&duration_text);
                     let thumbnail = best_thumbnail(r.get("thumbnail"));
+                    let mv_type = r
+                        .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
+                        || mv_type == "MUSIC_VIDEO_TYPE_UGC"
+                        || byline.to_ascii_lowercase().contains("views");
                     out.push(TrackItem {
                         video_id,
                         title,
@@ -1011,7 +1027,7 @@ fn collect_panel_tracks(val: &Value, out: &mut Vec<TrackItem>) {
                         thumbnail,
                         duration_secs,
                         duration_text,
-                        is_video: false,
+                        is_video,
                         is_autoplay: false,
                     });
                 }

@@ -87,6 +87,8 @@ enum BgEvent {
         audio_path: PathBuf,
         video_path: Option<PathBuf>,
         seq: u64,
+        has_video: bool,
+        is_video_active: bool,
     },
     MediaFailed {
         seq: u64,
@@ -210,6 +212,7 @@ pub struct MoribleApp {
     suggestions: Vec<String>,
     show_suggestions: bool,
     last_sug_query: String,
+    selected_suggestion: Option<usize>,
 
     home: Option<PersonalizedHome>,
     home_loading: bool,
@@ -233,6 +236,9 @@ pub struct MoribleApp {
     queue_idx: Option<usize>,
     play_seq: u64,
     video_mode: bool,
+    current_track_has_video: bool,
+    pending_seek: Option<(u64, Duration, bool)>,
+    seamless_switch_vid: Option<String>,
     media_loading: bool,
     media_error: Option<String>,
     stream_load_pct: Arc<AtomicU8>,
@@ -258,6 +264,8 @@ pub struct MoribleApp {
     toast: Option<(String, Instant)>,
     wave_phase: f64,
     focus_search_next: bool,
+    sidebar_creating_playlist: bool,
+    sidebar_new_playlist_name: String,
 
     update_checking: bool,
     update_downloading: bool,
@@ -365,6 +373,7 @@ impl MoribleApp {
             suggestions: Vec::new(),
             show_suggestions: false,
             last_sug_query: String::new(),
+            selected_suggestion: None,
             home: None,
             home_loading: false,
             home_error: None,
@@ -383,6 +392,9 @@ impl MoribleApp {
             queue_idx: None,
             play_seq: 0,
             video_mode: false,
+            current_track_has_video: false,
+            pending_seek: None,
+            seamless_switch_vid: None,
             media_loading: false,
             media_error: None,
             stream_load_pct: Arc::new(AtomicU8::new(0)),
@@ -404,6 +416,8 @@ impl MoribleApp {
             toast: None,
             wave_phase: 0.0,
             focus_search_next: false,
+            sidebar_creating_playlist: false,
+            sidebar_new_playlist_name: String::new(),
             update_checking: false,
             update_downloading: false,
             update_progress: Arc::new(Mutex::new((0, 0))),
@@ -532,6 +546,7 @@ impl MoribleApp {
         }
         self.tab = NavTab::Search;
         self.show_suggestions = false;
+        self.selected_suggestion = None;
         self.search_loading = true;
         let yt = self.innertube.clone();
         let filter = self.search_filter.clone();
@@ -608,21 +623,30 @@ impl MoribleApp {
             .get("default_video_mode")
             .map(String::as_str)
             .unwrap_or("auto");
-        let want_video = force_video.unwrap_or_else(|| {
-            if default_mode == "audio_only" {
-                false
-            } else {
-                track.is_video
-            }
-        });
-        self.video_mode = want_video;
-        if want_video {
+        let prefer_video = default_mode != "audio_only";
+        let explicit_video = force_video == Some(true);
+        self.video_mode = force_video.unwrap_or_else(|| prefer_video && track.is_video);
+        self.current_track_has_video = track.is_video || explicit_video;
+        if explicit_video {
             self.np_open = true;
         }
-        self.start_current_track();
+        self.start_current_track_inner(false, force_video);
     }
 
     fn start_current_track(&mut self) {
+        let default_mode = self
+            .settings
+            .get("default_video_mode")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let prefer_video = default_mode != "audio_only";
+        let track_hint = self.current_track().is_some_and(|t| t.is_video);
+        self.video_mode = prefer_video && track_hint;
+        self.current_track_has_video = track_hint;
+        self.start_current_track_inner(false, None);
+    }
+
+    fn start_current_track_inner(&mut self, seamless: bool, force_video: Option<bool>) {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
@@ -631,49 +655,65 @@ impl MoribleApp {
         self.media_loading = true;
         self.media_error = None;
         self.stream_load_pct.store(0, Ordering::Relaxed);
-        self.last_lyric_idx = None;
-        self.video.stop();
-        self.video_tex = None;
-        self.audio.stop();
 
-        let _ = self.db.record_history(&track_to_stored(&track));
-        self.history_list = self.db.list_history(80).unwrap_or_default();
-        self.cached_taste_counts.1 += 1;
+        if seamless {
+            let pos = self.audio.position();
+            let was_playing = self.audio.is_playing();
+            self.pending_seek = Some((seq, pos, was_playing));
+            self.seamless_switch_vid = Some(track.video_id.clone());
+        } else {
+            self.pending_seek = None;
+            self.seamless_switch_vid = None;
+            self.last_lyric_idx = None;
+            self.video.stop();
+            self.video_tex = None;
+            self.audio.stop();
 
-        // Update dynamic seed if cached
-        if self.bool_setting("dynamic_color", true) {
-            let large_url = size_thumb_url(&track.thumbnail, true);
-            if let Some(entry) = self.tex_cache.entries.get(&large_url) {
-                if let Some(seed) = entry.seed {
-                    self.seed_rgb = seed;
+            let _ = self.db.record_history(&track_to_stored(&track));
+            self.history_list = self.db.list_history(80).unwrap_or_default();
+            self.cached_taste_counts.1 += 1;
+
+            // Update dynamic seed if cached
+            if self.bool_setting("dynamic_color", true) {
+                let large_url = size_thumb_url(&track.thumbnail, true);
+                if let Some(entry) = self.tex_cache.entries.get(&large_url) {
+                    if let Some(seed) = entry.seed {
+                        self.seed_rgb = seed;
+                    }
                 }
             }
+
+            // Load lyrics
+            self.lyrics = None;
+            self.lyrics_loading = true;
+            let http = self.http.clone();
+            let tx = self.tx.clone();
+            let vid_lyr = track.video_id.clone();
+            let t_title = track.title.clone();
+            let t_artist = track.artist.clone();
+            let t_album = if track.album.is_empty() { None } else { Some(track.album.clone()) };
+            let t_dur = if track.duration_secs > 0 { Some(track.duration_secs) } else { None };
+            self.rt.spawn(async move {
+                let res = fetch_lyrics(&http, &t_title, &t_artist, t_album.as_deref(), t_dur)
+                    .await
+                    .unwrap_or(LyricsResult {
+                        synced: false,
+                        lines: Vec::new(),
+                        plain: None,
+                        source: "LrcLib".into(),
+                    });
+                let _ = tx.send(BgEvent::LyricsLoaded { video_id: vid_lyr, res });
+            });
         }
 
-        // Load lyrics
-        self.lyrics = None;
-        self.lyrics_loading = true;
-        let http = self.http.clone();
-        let tx = self.tx.clone();
-        let vid_lyr = track.video_id.clone();
-        let t_title = track.title.clone();
-        let t_artist = track.artist.clone();
-        let t_album = if track.album.is_empty() { None } else { Some(track.album.clone()) };
-        let t_dur = if track.duration_secs > 0 { Some(track.duration_secs) } else { None };
-        self.rt.spawn(async move {
-            let res = fetch_lyrics(&http, &t_title, &t_artist, t_album.as_deref(), t_dur)
-                .await
-                .unwrap_or(LyricsResult {
-                    synced: false,
-                    lines: Vec::new(),
-                    plain: None,
-                    source: "LrcLib".into(),
-                });
-            let _ = tx.send(BgEvent::LyricsLoaded { video_id: vid_lyr, res });
-        });
-
         // Resolve & prepare local/cached media file
-        let want_video = self.video_mode;
+        let explicit_video = force_video == Some(true) || (seamless && self.video_mode);
+        let default_mode = self
+            .settings
+            .get("default_video_mode")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let prefer_video = force_video.unwrap_or_else(|| default_mode != "audio_only");
         let quality = self
             .settings
             .get("audio_quality")
@@ -687,11 +727,12 @@ impl MoribleApp {
         let vid = track.video_id.clone();
         let tr_title = track.title.clone();
         let tr_artist = track.artist.clone();
+        let track_hint_video = track.is_video;
         let load_pct = self.stream_load_pct.clone();
 
         self.rt.spawn(async move {
-            // Check offline downloads first
-            if want_video {
+            // 1. Check offline video first if video is prioritized or requested
+            if prefer_video || explicit_video {
                 if let Ok(Some(dl)) = db.get_download_by_type(&vid, "video") {
                     let p = PathBuf::from(&dl.file_path);
                     if p.is_file() {
@@ -702,58 +743,228 @@ impl MoribleApp {
                             audio_path,
                             video_path: Some(p),
                             seq,
+                            has_video: true,
+                            is_video_active: true,
                         });
                         return;
                     }
                 }
-            } else if let Ok(Some(dl)) = db.get_download(&vid) {
-                let p = PathBuf::from(&dl.file_path);
-                let sidecar = p.with_extension("m4a");
-                let audio_path = if dl.media_type == "video" && sidecar.is_file() {
-                    Some(sidecar)
-                } else if p.is_file() {
-                    Some(p)
-                } else {
-                    None
-                };
-                if let Some(ap) = audio_path {
-                    let _ = tx2.send(BgEvent::MediaReady {
-                        video_id: vid,
-                        audio_path: ap,
-                        video_path: None,
-                        seq,
-                    });
-                    return;
+            }
+
+            // 2. If not explicitly asking for Video (MP4), use offline audio if already saved
+            if !explicit_video {
+                if let Ok(Some(dl)) = db.get_download(&vid) {
+                    let p = PathBuf::from(&dl.file_path);
+                    let sidecar = p.with_extension("m4a");
+                    let has_vid = dl.media_type == "video" && p.is_file();
+                    let audio_path = if dl.media_type == "video" && sidecar.is_file() {
+                        Some(sidecar)
+                    } else if p.is_file() {
+                        Some(p)
+                    } else {
+                        None
+                    };
+                    if let Some(ap) = audio_path {
+                        let _ = tx2.send(BgEvent::MediaReady {
+                            video_id: vid,
+                            audio_path: ap,
+                            video_path: None,
+                            seq,
+                            has_video: has_vid || track_hint_video,
+                            is_video_active: false,
+                        });
+                        return;
+                    }
                 }
             }
 
             let cache_dir = stream_cache_dir();
-            if !want_video {
-                let cache_path = cache_dir.join(format!("{}_a.m4a", vid));
-                if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 16_000) {
-                    prune_stream_cache(&[&cache_path]);
+
+            // 3. Prioritize or load native Video (MP4) when enabled & track genuinely has video
+            if prefer_video || explicit_video {
+                let mux_path = cache_dir.join(format!("{}_v.mp4", vid));
+                if mux_path.is_file() && std::fs::metadata(&mux_path).is_ok_and(|m| m.len() > 16_000) {
+                    prune_stream_cache(&[&mux_path]);
                     let _ = tx2.send(BgEvent::MediaReady {
                         video_id: vid,
-                        audio_path: cache_path,
-                        video_path: None,
+                        audio_path: mux_path.clone(),
+                        video_path: Some(mux_path),
                         seq,
+                        has_video: true,
+                        is_video_active: true,
                     });
                     return;
                 }
 
+                let va_path = cache_dir.join(format!("{}_va.m4a", vid));
+                let vv_path = cache_dir.join(format!("{}_vv.mp4", vid));
+                if va_path.is_file()
+                    && vv_path.is_file()
+                    && std::fs::metadata(&va_path).is_ok_and(|m| m.len() > 16_000)
+                    && std::fs::metadata(&vv_path).is_ok_and(|m| m.len() > 16_000)
+                {
+                    prune_stream_cache(&[&va_path, &vv_path]);
+                    let _ = tx2.send(BgEvent::MediaReady {
+                        video_id: vid,
+                        audio_path: va_path,
+                        video_path: Some(vv_path),
+                        seq,
+                        has_video: true,
+                        is_video_active: true,
+                    });
+                    return;
+                }
+
+                if let Ok(pair) = resolver.resolve_native_video_pair(&vid, &quality).await {
+                    let mut video_ok = false;
+                    for retry in 0..2 {
+                        let (audio_s, video_opt) = if retry == 0 {
+                            pair.clone()
+                        } else {
+                            resolver.invalidate(&vid);
+                            match resolver.resolve_native_video_pair(&vid, &quality).await {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            }
+                        };
+
+                        if let Some(video_s) = video_opt {
+                            let va_tmp = va_path.with_extension("part");
+                            let vv_tmp = vv_path.with_extension("part");
+                            let total_est = audio_s.content_length.unwrap_or(0)
+                                + video_s.content_length.unwrap_or(0);
+                            let dl_a = Arc::new(AtomicU64::new(0));
+                            let dl_v = Arc::new(AtomicU64::new(0));
+                            let dl_a2 = dl_a.clone();
+                            let dl_v2 = dl_v.clone();
+                            let dl_a_cb = dl_a.clone();
+                            let dl_v_cb = dl_v.clone();
+                            let lp_a = load_pct.clone();
+                            let lp_v = load_pct.clone();
+
+                            let f_aud = crate::download::download_ranged_to_path(
+                                &http2,
+                                &audio_s.url,
+                                &audio_s.user_agent,
+                                audio_s.content_length,
+                                &va_tmp,
+                                &va_path,
+                                move |dl, _| {
+                                    dl_a_cb.store(dl, Ordering::Relaxed);
+                                    if total_est > 0 {
+                                        let sum = dl + dl_v2.load(Ordering::Relaxed);
+                                        let p = ((sum as f64 / total_est as f64) * 100.0).min(100.0) as u8;
+                                        lp_a.store(p, Ordering::Relaxed);
+                                    }
+                                },
+                            );
+                            let f_vid = crate::download::download_ranged_to_path(
+                                &http2,
+                                &video_s.url,
+                                &video_s.user_agent,
+                                video_s.content_length,
+                                &vv_tmp,
+                                &vv_path,
+                                move |dl, _| {
+                                    dl_v_cb.store(dl, Ordering::Relaxed);
+                                    if total_est > 0 {
+                                        let sum = dl + dl_a2.load(Ordering::Relaxed);
+                                        let p = ((sum as f64 / total_est as f64) * 100.0).min(100.0) as u8;
+                                        lp_v.store(p, Ordering::Relaxed);
+                                    }
+                                },
+                            );
+
+                            if tokio::try_join!(f_aud, f_vid).is_ok() {
+                                prune_stream_cache(&[&va_path, &vv_path]);
+                                let _ = tx2.send(BgEvent::MediaReady {
+                                    video_id: vid.clone(),
+                                    audio_path: va_path.clone(),
+                                    video_path: Some(vv_path.clone()),
+                                    seq,
+                                    has_video: true,
+                                    is_video_active: true,
+                                });
+                                video_ok = true;
+                                break;
+                            } else {
+                                let _ = std::fs::remove_file(&va_path);
+                                let _ = std::fs::remove_file(&vv_path);
+                                let _ = std::fs::remove_file(&va_tmp);
+                                let _ = std::fs::remove_file(&vv_tmp);
+                            }
+                        } else {
+                            let tmp = mux_path.with_extension("part");
+                            if crate::download::download_ranged_to_path(
+                                &http2,
+                                &audio_s.url,
+                                &audio_s.user_agent,
+                                audio_s.content_length,
+                                &tmp,
+                                &mux_path,
+                                |dl, total| {
+                                    if let Some(t) = total.filter(|&x| x > 0) {
+                                        let p = ((dl as f64 / t as f64) * 100.0).min(100.0) as u8;
+                                        load_pct.store(p, Ordering::Relaxed);
+                                    }
+                                },
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                prune_stream_cache(&[&mux_path]);
+                                let _ = tx2.send(BgEvent::MediaReady {
+                                    video_id: vid.clone(),
+                                    audio_path: mux_path.clone(),
+                                    video_path: Some(mux_path.clone()),
+                                    seq,
+                                    has_video: true,
+                                    is_video_active: true,
+                                });
+                                video_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if video_ok {
+                        return;
+                    }
+                }
+            }
+
+            // 4. Audio-only path (also clean fallback if MP4 stream failed)
+            let cache_path = cache_dir.join(format!("{}_a.m4a", vid));
+            if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 16_000) {
+                prune_stream_cache(&[&cache_path]);
+                let _ = tx2.send(BgEvent::MediaReady {
+                    video_id: vid,
+                    audio_path: cache_path,
+                    video_path: None,
+                    seq,
+                    has_video: track_hint_video,
+                    is_video_active: false,
+                });
+                return;
+            }
+
+            let mut last_err = String::new();
+            for retry in 0..2 {
+                if retry > 0 {
+                    resolver.invalidate(&vid);
+                }
                 let stream = match resolver
                     .resolve_with_fallback(&yt, &vid, &tr_title, &tr_artist, &quality)
                     .await
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
-                        return;
+                        last_err = e;
+                        break;
                     }
                 };
 
                 let tmp = cache_path.with_extension("part");
-                if let Err(e) = crate::download::download_ranged_to_path(
+                match crate::download::download_ranged_to_path(
                     &http2,
                     &stream.url,
                     &stream.user_agent,
@@ -769,152 +980,34 @@ impl MoribleApp {
                 )
                 .await
                 {
-                    let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
-                    return;
+                    Ok(()) => {
+                        prune_stream_cache(&[&cache_path]);
+                        let _ = tx2.send(BgEvent::MediaReady {
+                            video_id: vid,
+                            audio_path: cache_path,
+                            video_path: None,
+                            seq,
+                            has_video: stream.has_video,
+                            is_video_active: false,
+                        });
+                        return;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        let _ = std::fs::remove_file(&tmp);
+                        let _ = std::fs::remove_file(&cache_path);
+                    }
                 }
-                prune_stream_cache(&[&cache_path]);
-                let _ = tx2.send(BgEvent::MediaReady {
-                    video_id: vid,
-                    audio_path: cache_path,
-                    video_path: None,
-                    seq,
-                });
-                return;
             }
-
-            let mux_path = cache_dir.join(format!("{}_v.mp4", vid));
-            if mux_path.is_file() && std::fs::metadata(&mux_path).is_ok_and(|m| m.len() > 16_000) {
-                prune_stream_cache(&[&mux_path]);
-                let _ = tx2.send(BgEvent::MediaReady {
-                    video_id: vid,
-                    audio_path: mux_path.clone(),
-                    video_path: Some(mux_path),
-                    seq,
-                });
-                return;
-            }
-
-            let va_path = cache_dir.join(format!("{}_va.m4a", vid));
-            let vv_path = cache_dir.join(format!("{}_vv.mp4", vid));
-            if va_path.is_file()
-                && vv_path.is_file()
-                && std::fs::metadata(&va_path).is_ok_and(|m| m.len() > 16_000)
-                && std::fs::metadata(&vv_path).is_ok_and(|m| m.len() > 16_000)
-            {
-                prune_stream_cache(&[&va_path, &vv_path]);
-                let _ = tx2.send(BgEvent::MediaReady {
-                    video_id: vid,
-                    audio_path: va_path,
-                    video_path: Some(vv_path),
-                    seq,
-                });
-                return;
-            }
-
-            let (audio_s, video_opt) = match resolver
-                .resolve_video_with_fallback(&yt, &vid, &tr_title, &tr_artist, &quality)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
-                    return;
-                }
-            };
-
-            if let Some(video_s) = video_opt {
-                let va_tmp = va_path.with_extension("part");
-                let vv_tmp = vv_path.with_extension("part");
-                let total_est = audio_s.content_length.unwrap_or(0) + video_s.content_length.unwrap_or(0);
-                let dl_a = Arc::new(AtomicU64::new(0));
-                let dl_v = Arc::new(AtomicU64::new(0));
-                let dl_a2 = dl_a.clone();
-                let dl_v2 = dl_v.clone();
-                let dl_a_cb = dl_a.clone();
-                let dl_v_cb = dl_v.clone();
-                let lp_a = load_pct.clone();
-                let lp_v = load_pct.clone();
-
-                let f_aud = crate::download::download_ranged_to_path(
-                    &http2,
-                    &audio_s.url,
-                    &audio_s.user_agent,
-                    audio_s.content_length,
-                    &va_tmp,
-                    &va_path,
-                    move |dl, _| {
-                        dl_a_cb.store(dl, Ordering::Relaxed);
-                        if total_est > 0 {
-                            let sum = dl + dl_v2.load(Ordering::Relaxed);
-                            let p = ((sum as f64 / total_est as f64) * 100.0).min(100.0) as u8;
-                            lp_a.store(p, Ordering::Relaxed);
-                        }
-                    },
-                );
-                let f_vid = crate::download::download_ranged_to_path(
-                    &http2,
-                    &video_s.url,
-                    &video_s.user_agent,
-                    video_s.content_length,
-                    &vv_tmp,
-                    &vv_path,
-                    move |dl, _| {
-                        dl_v_cb.store(dl, Ordering::Relaxed);
-                        if total_est > 0 {
-                            let sum = dl + dl_a2.load(Ordering::Relaxed);
-                            let p = ((sum as f64 / total_est as f64) * 100.0).min(100.0) as u8;
-                            lp_v.store(p, Ordering::Relaxed);
-                        }
-                    },
-                );
-
-                if let Err(e) = tokio::try_join!(f_aud, f_vid) {
-                    let _ = std::fs::remove_file(&va_path);
-                    let _ = std::fs::remove_file(&vv_path);
-                    let _ = std::fs::remove_file(&va_tmp);
-                    let _ = std::fs::remove_file(&vv_tmp);
-                    let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
-                    return;
-                }
-                prune_stream_cache(&[&va_path, &vv_path]);
-                let _ = tx2.send(BgEvent::MediaReady {
-                    video_id: vid,
-                    audio_path: va_path,
-                    video_path: Some(vv_path),
-                    seq,
-                });
-            } else {
-                let tmp = mux_path.with_extension("part");
-                if let Err(e) = crate::download::download_ranged_to_path(
-                    &http2,
-                    &audio_s.url,
-                    &audio_s.user_agent,
-                    audio_s.content_length,
-                    &tmp,
-                    &mux_path,
-                    |dl, total| {
-                        if let Some(t) = total.filter(|&x| x > 0) {
-                            let p = ((dl as f64 / t as f64) * 100.0).min(100.0) as u8;
-                            load_pct.store(p, Ordering::Relaxed);
-                        }
-                    },
-                )
-                .await
-                {
-                    let _ = tx2.send(BgEvent::MediaFailed { seq, err: e });
-                    return;
-                }
-                prune_stream_cache(&[&mux_path]);
-                let _ = tx2.send(BgEvent::MediaReady {
-                    video_id: vid,
-                    audio_path: mux_path.clone(),
-                    video_path: Some(mux_path),
-                    seq,
-                });
-            }
+            let _ = tx2.send(BgEvent::MediaFailed {
+                seq,
+                err: last_err,
+            });
         });
 
-        self.maybe_fetch_autoplay();
+        if !seamless {
+            self.maybe_fetch_autoplay();
+        }
     }
 
     fn maybe_fetch_autoplay(&mut self) {
@@ -1127,6 +1220,7 @@ impl MoribleApp {
                 }
                 BgEvent::SuggestionsLoaded(list) => {
                     self.suggestions = list;
+                    self.selected_suggestion = None;
                 }
                 BgEvent::CollectionLoaded(res) => {
                     self.collection_loading = false;
@@ -1140,9 +1234,32 @@ impl MoribleApp {
                     audio_path,
                     video_path,
                     seq,
+                    has_video,
+                    is_video_active,
                 } => {
                     if seq == self.play_seq {
                         self.media_loading = false;
+                        self.current_track_has_video = has_video || video_path.is_some();
+                        self.video_mode = is_video_active && video_path.is_some();
+
+                        let resume = if let Some((p_seq, fallback_pos, was_playing)) = self.pending_seek.take() {
+                            if p_seq == seq {
+                                let pos = if self.seamless_switch_vid.as_deref() == Some(video_id.as_str())
+                                    && self.audio.is_playing()
+                                {
+                                    self.audio.position()
+                                } else {
+                                    fallback_pos
+                                };
+                                Some((pos, self.audio.is_playing() || was_playing))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        self.seamless_switch_vid = None;
+
                         match self.audio.play_file(&audio_path) {
                             Ok(dur) => {
                                 self.media_error = None;
@@ -1155,8 +1272,24 @@ impl MoribleApp {
                                         }
                                     }
                                 }
+                                if let Some((pos, should_play)) = resume {
+                                    if pos > Duration::from_millis(200) {
+                                        let _ = self.audio.seek(pos);
+                                    }
+                                    if !should_play {
+                                        self.audio.pause();
+                                    }
+                                }
                                 if let Some(vp) = video_path {
                                     self.video.load(vp);
+                                    if let Some((pos, _)) = resume {
+                                        if pos > Duration::from_millis(200) {
+                                            self.video.seek(pos);
+                                        }
+                                    }
+                                } else {
+                                    self.video.stop();
+                                    self.video_tex = None;
                                 }
                             }
                             Err(e) => {
@@ -1164,12 +1297,13 @@ impl MoribleApp {
                                 self.notify(format!("Playback error: {}", e));
                             }
                         }
-                        let _ = video_id;
                     }
                 }
                 BgEvent::MediaFailed { seq, err } => {
                     if seq == self.play_seq {
                         self.media_loading = false;
+                        self.pending_seek = None;
+                        self.seamless_switch_vid = None;
                         self.media_error = Some(err.clone());
                         self.notify(format!("Stream error: {}", err));
                     }
@@ -2622,7 +2756,7 @@ impl MoribleApp {
             ui.label(RichText::new("Video Playback Mode").size(14.0).strong());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (m, lbl) in [("auto", "Auto MP4 on Videos"), ("audio_only", "Audio Only")] {
+                for (m, lbl) in [("auto", "Prioritize Video (MP4)"), ("audio_only", "Audio Only")] {
                     if m3_chip(ui, lbl, def_video == m, &tokens).clicked() {
                         self.save_setting("default_video_mode", m);
                     }
@@ -2957,74 +3091,111 @@ impl MoribleApp {
                     .unwrap_or_else(|| cur_track.as_ref().map(|t| t.duration_secs.max(0) as f32).unwrap_or(0.0));
                 let load_pct = self.stream_load_pct.load(Ordering::Relaxed);
 
+                let total_w = ui.available_width();
+                let left_w = 248.0_f32;
+                let right_w = 310.0_f32;
+                let center_w = (total_w - left_w - right_w - 20.0).max(200.0);
+
                 ui.horizontal_centered(|ui| {
-                    // Left: Artwork + Title
-                    let left_w = 250.0;
-                    ui.allocate_ui(vec2(left_w, 64.0), |ui| {
-                        ui.horizontal_centered(|ui| {
+                    // Left: Artwork or Live Video Preview + Title
+                    ui.allocate_ui_with_layout(vec2(left_w, 64.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        let (art_sz, art_r) = if self.video_mode && self.video_tex.is_some() {
+                            (vec2(82.0, 48.0), 8.0)
+                        } else {
+                            (vec2(52.0, 52.0), 10.0)
+                        };
+                        let r = if self.video_mode {
+                            if let Some(ref vtex) = self.video_tex {
+                                let (rect, _) = ui.allocate_exact_size(art_sz, Sense::hover());
+                                ui.painter().rect_filled(rect, art_r, Color32::BLACK);
+                                egui::Image::from_texture(vtex)
+                                    .fit_to_exact_size(rect.size())
+                                    .corner_radius(CornerRadius::same(art_r as u8))
+                                    .paint_at(ui, rect);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(art_r as u8),
+                                    Stroke::new(1.0_f32, tokens.outline_variant),
+                                    egui::StrokeKind::Inside,
+                                );
+                                rect
+                            } else {
+                                let tex = cur_track
+                                    .as_ref()
+                                    .and_then(|t| self.request_thumb(&t.thumbnail, false))
+                                    .cloned();
+                                artwork_box(ui, art_sz, art_r, tex.as_ref(), &tokens)
+                            }
+                        } else {
                             let tex = cur_track
                                 .as_ref()
                                 .and_then(|t| self.request_thumb(&t.thumbnail, false))
                                 .cloned();
-                            let r = artwork_box(ui, vec2(52.0, 52.0), 10.0, tex.as_ref(), &tokens);
-                            let meta_resp = ui.interact(r, ui.id().with("mini_art"), Sense::click());
-                            ui.allocate_ui_with_layout(vec2(186.0, 46.0), Layout::top_down(Align::LEFT), |ui| {
-                                ui.set_max_width(186.0);
-                                let title = cur_track.as_ref().map(|t| t.title.as_str()).unwrap_or("Nothing playing");
-                                let (sub_buf, sub_col) = if self.media_loading {
-                                    (format!("Buffering {}%...", load_pct), tokens.primary)
-                                } else if self.media_error.is_some() {
-                                    ("Playback failed (hover for details)".to_string(), tokens.error)
-                                } else {
-                                    (
-                                        cur_track.as_ref().map(|t| t.artist.clone()).unwrap_or_else(|| "Pick a song or video".into()),
-                                        tokens.on_surface_variant,
-                                    )
-                                };
-                                ui.add(egui::Label::new(RichText::new(title).strong().size(13.5)).truncate().selectable(false));
-                                let sub_lbl = ui.add(
-                                    egui::Label::new(RichText::new(sub_buf).size(12.0).color(sub_col))
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                                if !self.media_loading {
-                                    if let Some(ref err) = self.media_error {
-                                        sub_lbl.on_hover_text(err);
-                                    }
+                            artwork_box(ui, art_sz, art_r, tex.as_ref(), &tokens)
+                        };
+                        let meta_resp = ui.interact(r, ui.id().with("mini_art"), Sense::click());
+                        let meta_w = (left_w - art_sz.x - 12.0).max(110.0);
+                        ui.allocate_ui_with_layout(vec2(meta_w, 46.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_max_width(meta_w);
+                            let title = cur_track.as_ref().map(|t| t.title.as_str()).unwrap_or("Nothing playing");
+                            let (sub_buf, sub_col) = if self.media_loading {
+                                (format!("Buffering {}%...", load_pct), tokens.primary)
+                            } else if self.media_error.is_some() {
+                                ("Playback failed (hover for details)".to_string(), tokens.error)
+                            } else {
+                                (
+                                    cur_track.as_ref().map(|t| t.artist.clone()).unwrap_or_else(|| "Pick a song or video".into()),
+                                    tokens.on_surface_variant,
+                                )
+                            };
+                            ui.add(egui::Label::new(RichText::new(title).strong().size(13.5)).truncate().selectable(false));
+                            let sub_lbl = ui.add(
+                                egui::Label::new(RichText::new(sub_buf).size(12.0).color(sub_col))
+                                    .truncate()
+                                    .selectable(false),
+                            );
+                            if !self.media_loading {
+                                if let Some(ref err) = self.media_error {
+                                    sub_lbl.on_hover_text(err);
                                 }
-                            });
-                            if meta_resp.clicked() && cur_track.is_some() {
-                                self.np_open = !self.np_open;
                             }
                         });
+                        if meta_resp.clicked() && cur_track.is_some() {
+                            self.np_open = !self.np_open;
+                        }
                     });
 
-                    // Center: Controls + Wavy Slider
-                    let center_w = (ui.available_width() - 255.0).max(200.0);
-                    ui.allocate_ui(vec2(center_w, 68.0), |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space((center_w * 0.5 - 62.0).max(0.0));
-                                if icon_button(ui, 30.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous").clicked() {
-                                    self.play_prev();
-                                }
-                                if fab_play_button(ui, 36.0, playing, &tokens).clicked() {
-                                    self.audio.toggle_pause();
-                                }
-                                if icon_button(ui, 30.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next").clicked() {
-                                    self.play_next();
-                                }
-                            });
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
+                    // Center: Controls + Wavy Slider (strictly bounded within center_w)
+                    ui.allocate_ui_with_layout(vec2(center_w, 68.0), Layout::top_down(Align::LEFT), |ui| {
+                        ui.set_width(center_w);
+                        ui.set_max_width(center_w);
+                        ui.horizontal(|ui| {
+                            ui.add_space(((center_w - 116.0) * 0.5).max(0.0));
+                            if icon_button(ui, 30.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous").clicked() {
+                                self.play_prev();
+                            }
+                            if fab_play_button(ui, 36.0, playing, &tokens).clicked() {
+                                self.audio.toggle_pause();
+                            }
+                            if icon_button(ui, 30.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next").clicked() {
+                                self.play_next();
+                            }
+                        });
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.allocate_ui_with_layout(vec2(36.0, 18.0), Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(RichText::new(fmt_secs(pos_secs as i64)).size(11.0).color(tokens.on_surface_variant));
-                                let ratio = if dur_secs > 0.0 { pos_secs / dur_secs } else { 0.0 };
-                                let sw = (ui.available_width() - 44.0).max(60.0);
-                                if let Some(new_r) = wavy_slider(ui, sw, 18.0, ratio, dur_secs, playing, self.wave_phase, &tokens) {
-                                    let target = Duration::from_secs_f32(new_r * dur_secs);
-                                    let _ = self.audio.seek(target);
-                                    self.video.seek(target);
-                                }
+                            });
+                            let ratio = if dur_secs > 0.0 { pos_secs / dur_secs } else { 0.0 };
+                            let sw = (center_w - 92.0).max(80.0);
+                            if let Some(new_r) = wavy_slider(ui, sw, 18.0, ratio, dur_secs, playing, self.wave_phase, &tokens) {
+                                let target = Duration::from_secs_f32(new_r * dur_secs);
+                                let _ = self.audio.seek(target);
+                                self.video.seek(target);
+                            }
+                            ui.allocate_ui_with_layout(vec2(36.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(fmt_secs(dur_secs as i64)).size(11.0).color(tokens.on_surface_variant));
                             });
                         });
@@ -3099,12 +3270,20 @@ impl MoribleApp {
                     ui.label(RichText::new("Now Playing").size(15.0).strong().color(tokens.on_surface));
                     ui.add_space(14.0);
 
-                    // Song | Video Segmented Mode Switcher
-                    for (vm, lbl) in [(false, "Song"), (true, "Video (MP4)")] {
-                        let active = self.video_mode == vm;
-                        if m3_chip(ui, lbl, active, &tokens).clicked() && self.video_mode != vm {
-                            self.video_mode = vm;
-                            self.start_current_track();
+                    // Song | Video Segmented Mode Switcher (only shown if track has native MP4 video)
+                    if self.current_track_has_video || self.video_mode {
+                        for (vm, lbl) in [(false, "Song"), (true, "Video (MP4)")] {
+                            let active = self.video_mode == vm;
+                            if m3_chip(ui, lbl, active, &tokens).clicked() && self.video_mode != vm {
+                                if !vm {
+                                    self.video_mode = false;
+                                    self.video.stop();
+                                    self.video_tex = None;
+                                } else {
+                                    self.video_mode = true;
+                                    self.start_current_track_inner(true, Some(true));
+                                }
+                            }
                         }
                     }
 
@@ -3115,7 +3294,9 @@ impl MoribleApp {
                         if icon_button(ui, 34.0, IconKind::Playlist, tokens.on_surface, tokens.surface_container_high, "Add to Playlist").clicked() {
                             self.playlist_modal_track = Some(track.clone());
                         }
-                        if m3_button(ui, "Download MP4", false, &tokens).clicked() {
+                        if (self.current_track_has_video || self.video_mode)
+                            && m3_button(ui, "Download MP4", false, &tokens).clicked()
+                        {
                             self.start_download(track.clone(), "video");
                         }
                         if m3_button(ui, "Download Audio", false, &tokens).clicked() {
@@ -3402,18 +3583,7 @@ impl MoribleApp {
             });
     }
 
-    fn render_video_viewport(&mut self, ctx: &egui::Context, ui: &mut Ui, size: Vec2) {
-        if let Some(frame) = self.video.current_frame() {
-            if frame.seq != self.video_last_seq {
-                self.video_last_seq = frame.seq;
-                let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
-                if let Some(ref mut tex) = self.video_tex {
-                    tex.set(img, TextureOptions::LINEAR);
-                } else {
-                    self.video_tex = Some(ctx.load_texture("active_video_frame", img, TextureOptions::LINEAR));
-                }
-            }
-        }
+    fn render_video_viewport(&mut self, _ctx: &egui::Context, ui: &mut Ui, size: Vec2) {
 
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().rect_filled(rect, 14.0, Color32::BLACK);
@@ -3512,7 +3682,16 @@ impl MoribleApp {
                         self.play_track(track.clone(), None, 0, None);
                         self.action_track = None;
                     }
-                    if m3_menu_item(ui, IconKind::Video, "Watch Video (MP4)", false, &tokens).clicked() {
+                    let track_can_video = track.is_video
+                        || (self.current_track().is_some_and(|c| c.video_id == track.video_id)
+                            && (self.current_track_has_video || self.video_mode))
+                        || self
+                            .downloads
+                            .iter()
+                            .any(|d| d.video_id == track.video_id && d.media_type == "video");
+                    if track_can_video
+                        && m3_menu_item(ui, IconKind::Video, "Watch Video (MP4)", false, &tokens).clicked()
+                    {
                         self.play_track(track.clone(), None, 0, Some(true));
                         self.action_track = None;
                     }
@@ -3555,7 +3734,9 @@ impl MoribleApp {
                         self.start_download(track.clone(), "audio");
                         self.action_track = None;
                     }
-                    if m3_menu_item(ui, IconKind::Video, "Download Video (.mp4)", false, &tokens).clicked() {
+                    if track_can_video
+                        && m3_menu_item(ui, IconKind::Video, "Download Video (.mp4)", false, &tokens).clicked()
+                    {
                         self.start_download(track.clone(), "video");
                         self.action_track = None;
                     }
@@ -3711,6 +3892,19 @@ impl eframe::App for MoribleApp {
             self.audio.position().as_millis() as i64,
             self.audio.is_playing(),
         );
+        if self.video_mode {
+            if let Some(frame) = self.video.current_frame() {
+                if frame.seq != self.video_last_seq {
+                    self.video_last_seq = frame.seq;
+                    let img = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+                    if let Some(ref mut tex) = self.video_tex {
+                        tex.set(img, TextureOptions::LINEAR);
+                    } else {
+                        self.video_tex = Some(ctx.load_texture("active_video_frame", img, TextureOptions::LINEAR));
+                    }
+                }
+            }
+        }
         self.poll_events(ctx);
         self.handle_shortcuts(ctx);
 
@@ -3785,6 +3979,33 @@ impl eframe::App for MoribleApp {
                         } else {
                             Stroke::new(1.0_f32, tokens.outline_variant)
                         };
+                        let (nav_down, nav_up, sug_enter) =
+                            if self.show_suggestions && !self.suggestions.is_empty() {
+                                ctx.input_mut(|i| {
+                                    let d = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
+                                        || i.consume_key(egui::Modifiers::NONE, Key::PageDown);
+                                    let u = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                                        || i.consume_key(egui::Modifiers::NONE, Key::PageUp);
+                                    let e = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                                    (d, u, e)
+                                })
+                            } else {
+                                (false, false, false)
+                            };
+                        if nav_down && !self.suggestions.is_empty() {
+                            let len = self.suggestions.len();
+                            self.selected_suggestion = Some(match self.selected_suggestion {
+                                Some(idx) => (idx + 1) % len,
+                                None => 0,
+                            });
+                        } else if nav_up && !self.suggestions.is_empty() {
+                            let len = self.suggestions.len();
+                            self.selected_suggestion = Some(match self.selected_suggestion {
+                                Some(0) | None => len - 1,
+                                Some(idx) => idx - 1,
+                            });
+                        }
+
                         let pill_resp = Frame::NONE
                             .fill(tokens.surface_container_high)
                             .stroke(pill_stroke)
@@ -3813,6 +4034,7 @@ impl eframe::App for MoribleApp {
                                     {
                                         self.search_query.clear();
                                         self.suggestions.clear();
+                                        self.selected_suggestion = None;
                                         self.show_suggestions = false;
                                     }
                                     resp
@@ -3823,6 +4045,7 @@ impl eframe::App for MoribleApp {
 
                         if resp.changed() && self.search_query != self.last_sug_query {
                             self.last_sug_query = self.search_query.clone();
+                            self.selected_suggestion = None;
                             let q = self.search_query.trim().to_string();
                             if q.is_empty() {
                                 self.suggestions.clear();
@@ -3839,16 +4062,25 @@ impl eframe::App for MoribleApp {
                                 });
                             }
                         }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if sug_enter {
+                            if let Some(idx) = self.selected_suggestion {
+                                if let Some(pick) = self.suggestions.get(idx).cloned() {
+                                    self.search_query = pick;
+                                }
+                            }
+                            self.run_search();
+                        } else if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             self.run_search();
                         }
                         if ui.input(|i| i.key_pressed(Key::Escape)) {
                             self.show_suggestions = false;
+                            self.selected_suggestion = None;
                         }
 
                         let mut sug_hovered = false;
                         if self.show_suggestions && !self.suggestions.is_empty() {
                             let area_resp = egui::Area::new(egui::Id::new("search_sug_popup"))
+                                .order(egui::Order::Foreground)
                                 .fixed_pos(pill_resp.response.rect.left_bottom() + vec2(0.0, 6.0))
                                 .show(ctx, |ui| {
                                     Frame::NONE
@@ -3858,8 +4090,51 @@ impl eframe::App for MoribleApp {
                                         .inner_margin(Margin::same(8))
                                         .show(ui, |ui| {
                                             ui.set_width(pill_w.max(320.0));
-                                            for s in self.suggestions.clone() {
-                                                if m3_menu_item(ui, IconKind::Search, &s, false, &tokens).clicked() {
+                                            for (idx, s) in self.suggestions.clone().into_iter().enumerate() {
+                                                let is_sel = self.selected_suggestion == Some(idx);
+                                                let item_w = ui.available_width().max(240.0);
+                                                let (s_rect, s_resp) =
+                                                    ui.allocate_exact_size(vec2(item_w, 36.0), Sense::click());
+                                                if is_sel || s_resp.hovered() {
+                                                    let fill = if is_sel {
+                                                        tokens.secondary_container
+                                                    } else {
+                                                        tokens.surface_container_highest
+                                                    };
+                                                    ui.painter().rect(
+                                                        s_rect,
+                                                        CornerRadius::same(10),
+                                                        fill,
+                                                        if is_sel {
+                                                            Stroke::new(1.0_f32, tokens.primary)
+                                                        } else {
+                                                            Stroke::NONE
+                                                        },
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                let ir = Rect::from_center_size(
+                                                    pos_left_center(s_rect, 20.0),
+                                                    vec2(16.0, 16.0),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    IconKind::Search,
+                                                    if is_sel { tokens.primary } else { tokens.on_surface_variant },
+                                                );
+                                                let clip = Rect::from_min_max(
+                                                    pos_left_center(s_rect, 38.0),
+                                                    s_rect.right_bottom(),
+                                                );
+                                                ui.painter().with_clip_rect(clip).text(
+                                                    pos_left_center(s_rect, 40.0),
+                                                    Align2::LEFT_CENTER,
+                                                    &s,
+                                                    FontId::proportional(13.5),
+                                                    if is_sel { tokens.on_secondary_container } else { tokens.on_surface },
+                                                );
+                                                if s_resp.clicked() {
                                                     self.search_query = s;
                                                     self.run_search();
                                                 }
@@ -3875,6 +4150,7 @@ impl eframe::App for MoribleApp {
                             && ctx.input(|i| i.pointer.any_click())
                         {
                             self.show_suggestions = false;
+                            self.selected_suggestion = None;
                         }
                     });
                 });
@@ -3886,7 +4162,7 @@ impl eframe::App for MoribleApp {
             self.render_now_playing(ctx);
         } else {
             egui::SidePanel::left("nav_rail")
-                .exact_width(188.0)
+                .exact_width(214.0)
                 .resizable(false)
                 .frame(
                     Frame::NONE
@@ -3908,7 +4184,7 @@ impl eframe::App for MoribleApp {
                         let bg = if active { tokens.secondary_container } else { Color32::TRANSPARENT };
                         let fg = if active { tokens.on_secondary_container } else { tokens.on_surface_variant };
                         let icon_col = if active { tokens.primary } else { tokens.on_surface_variant };
-                        let (rect, resp) = ui.allocate_exact_size(vec2(168.0, 38.0), Sense::click());
+                        let (rect, resp) = ui.allocate_exact_size(vec2(194.0, 38.0), Sense::click());
                         if active || resp.hovered() {
                             let fill = if active { bg } else { tokens.surface_container_high };
                             ui.painter().rect_filled(rect, 19.0, fill);
@@ -3934,6 +4210,149 @@ impl eframe::App for MoribleApp {
                         }
                         ui.add_space(4.0);
                     }
+
+                    m3_setting_divider(ui, &tokens);
+
+                    let btn_label = if self.sidebar_creating_playlist {
+                        "Cancel"
+                    } else {
+                        "+ New Playlist"
+                    };
+                    if m3_button(ui, btn_label, !self.sidebar_creating_playlist, &tokens).clicked() {
+                        self.sidebar_creating_playlist = !self.sidebar_creating_playlist;
+                        self.sidebar_new_playlist_name.clear();
+                    }
+
+                    if self.sidebar_creating_playlist {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            Frame::NONE
+                                .fill(tokens.surface_container_high)
+                                .stroke(Stroke::new(1.0_f32, tokens.outline_variant))
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.sidebar_new_playlist_name)
+                                            .frame(false)
+                                            .hint_text("Playlist name...")
+                                            .desired_width(118.0),
+                                    );
+                                });
+                            if m3_button(ui, "Add", true, &tokens).clicked()
+                                && !self.sidebar_new_playlist_name.trim().is_empty()
+                            {
+                                let name = self.sidebar_new_playlist_name.trim().to_string();
+                                self.sidebar_new_playlist_name.clear();
+                                self.sidebar_creating_playlist = false;
+                                if let Ok(pl) = self.db.create_playlist(&name) {
+                                    self.playlists = self.db.list_playlists().unwrap_or_default();
+                                    self.notify(format!("Created \"{}\"", pl.name));
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("sidebar_playlists")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // Pinned Liked Songs quick link
+                            let liked_active =
+                                self.tab == NavTab::Library && self.lib_tab == LibrarySubTab::Liked;
+                            let (l_rect, l_resp) = ui.allocate_exact_size(vec2(194.0, 44.0), Sense::click());
+                            if liked_active || l_resp.hovered() {
+                                let fill = if liked_active {
+                                    tokens.secondary_container
+                                } else {
+                                    tokens.surface_container_high
+                                };
+                                ui.painter().rect_filled(l_rect, 12.0, fill);
+                            }
+                            let icon_box = Rect::from_min_size(
+                                eframe::egui::pos2(l_rect.left() + 6.0, l_rect.center().y - 15.0),
+                                vec2(30.0, 30.0),
+                            );
+                            ui.painter().rect_filled(icon_box, 8.0, tokens.primary_container);
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(icon_box.center(), vec2(15.0, 15.0)),
+                                IconKind::Heart,
+                                tokens.primary,
+                            );
+                            let l_clip = Rect::from_min_max(
+                                eframe::egui::pos2(l_rect.left() + 42.0, l_rect.top()),
+                                eframe::egui::pos2(l_rect.right() - 6.0, l_rect.bottom()),
+                            );
+                            let lp = ui.painter().with_clip_rect(l_clip);
+                            lp.text(
+                                eframe::egui::pos2(l_rect.left() + 42.0, l_rect.center().y - 7.5),
+                                Align2::LEFT_CENTER,
+                                "Liked Songs",
+                                FontId::proportional(13.0),
+                                if liked_active { tokens.on_secondary_container } else { tokens.on_surface },
+                            );
+                            lp.text(
+                                eframe::egui::pos2(l_rect.left() + 42.0, l_rect.center().y + 8.0),
+                                Align2::LEFT_CENTER,
+                                format!("{} songs", self.liked_list.len()),
+                                FontId::proportional(11.0),
+                                tokens.on_surface_variant,
+                            );
+                            if l_resp.clicked() {
+                                self.tab = NavTab::Library;
+                                self.lib_tab = LibrarySubTab::Liked;
+                                self.refresh_local_lists();
+                            }
+
+                            for pl in self.playlists.clone() {
+                                let pl_active = self.tab == NavTab::Collection
+                                    && self.local_playlist_id == Some(pl.id);
+                                let (p_rect, p_resp) =
+                                    ui.allocate_exact_size(vec2(194.0, 44.0), Sense::click());
+                                if pl_active || p_resp.hovered() {
+                                    let fill = if pl_active {
+                                        tokens.secondary_container
+                                    } else {
+                                        tokens.surface_container_high
+                                    };
+                                    ui.painter().rect_filled(p_rect, 12.0, fill);
+                                }
+                                let cov_r = Rect::from_min_size(
+                                    eframe::egui::pos2(p_rect.left() + 6.0, p_rect.center().y - 15.0),
+                                    vec2(30.0, 30.0),
+                                );
+                                if ui.is_rect_visible(p_rect.expand(80.0)) {
+                                    let covers = self.request_playlist_covers(&pl.cover_thumbnails);
+                                    paint_playlist_cover(ui, cov_r, 7.0, &covers, &tokens);
+                                } else {
+                                    ui.painter().rect_filled(cov_r, 7.0, tokens.surface_container_high);
+                                }
+                                let p_clip = Rect::from_min_max(
+                                    eframe::egui::pos2(p_rect.left() + 42.0, p_rect.top()),
+                                    eframe::egui::pos2(p_rect.right() - 6.0, p_rect.bottom()),
+                                );
+                                let pp = ui.painter().with_clip_rect(p_clip);
+                                pp.text(
+                                    eframe::egui::pos2(p_rect.left() + 42.0, p_rect.center().y - 7.5),
+                                    Align2::LEFT_CENTER,
+                                    truncate_str(&pl.name, 18),
+                                    FontId::proportional(13.0),
+                                    if pl_active { tokens.on_secondary_container } else { tokens.on_surface },
+                                );
+                                pp.text(
+                                    eframe::egui::pos2(p_rect.left() + 42.0, p_rect.center().y + 8.0),
+                                    Align2::LEFT_CENTER,
+                                    format!("{} tracks", pl.track_count),
+                                    FontId::proportional(11.0),
+                                    tokens.on_surface_variant,
+                                );
+                                if p_resp.clicked() {
+                                    self.open_local_playlist(&pl);
+                                }
+                            }
+                        });
                 });
 
             egui::CentralPanel::default()

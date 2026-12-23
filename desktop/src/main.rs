@@ -44,7 +44,8 @@ fn main() -> eframe::Result<()> {
         .gzip(true)
         .deflate(true)
         .connect_timeout(Duration::from_secs(12))
-        .pool_max_idle_per_host(2)
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_max_idle_per_host(6)
         .build()
         .expect("build reqwest client");
 
