@@ -1,6 +1,6 @@
 [package]
 name = "morible-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "Ultra-lightweight 100% Pure-Rust native Windows music and video player (Morible Desktop)"
 authors = ["Moonlight"]
 edition = "2021"
@@ -28,3 +28,6 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

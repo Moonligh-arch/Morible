@@ -112,6 +112,167 @@ fn select_windows_exe_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     exe_assets.into_iter().next()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AtomEntry {
+    tag: String,
+    version: String,
+    ver_tuple: (u64, u64, u64),
+    title: String,
+    html_url: String,
+    updated: String,
+}
+
+fn extract_xml_tag(block: &str, tag: &str) -> String {
+    let open = format!("<{}", tag);
+    let close = format!("</{}>", tag);
+    let Some(start) = block.find(&open) else {
+        return String::new();
+    };
+    let rest = &block[start + open.len()..];
+    let Some(gt) = rest.find('>') else {
+        return String::new();
+    };
+    let after = &rest[gt + 1..];
+    let Some(end) = after.find(&close) else {
+        return String::new();
+    };
+    after[..end].trim().to_string()
+}
+
+fn extract_release_href(block: &str) -> Option<String> {
+    let mut search = block;
+    while let Some(idx) = search.find("href=\"") {
+        let rest = &search[idx + 6..];
+        if let Some(end) = rest.find('"') {
+            let href = &rest[..end];
+            if href.contains("/releases/tag/") {
+                return Some(href.to_string());
+            }
+            search = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn parse_releases_atom(xml: &str) -> Vec<AtomEntry> {
+    let mut out = Vec::new();
+    for chunk in xml.split("<entry>").skip(1) {
+        let block = chunk.split("</entry>").next().unwrap_or(chunk);
+        let Some(href) = extract_release_href(block) else {
+            continue;
+        };
+        let raw_tag = href
+            .rsplit("/releases/tag/")
+            .next()
+            .unwrap_or("")
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !raw_tag.to_ascii_lowercase().starts_with("desktop") {
+            continue;
+        }
+        let Some(ver_tuple) = parse_version(&raw_tag) else {
+            continue;
+        };
+        let version = format!("{}.{}.{}", ver_tuple.0, ver_tuple.1, ver_tuple.2);
+        let title = extract_xml_tag(block, "title");
+        let updated = extract_xml_tag(block, "updated");
+        let html_url = if href.starts_with("https://") || href.starts_with("http://") {
+            href
+        } else {
+            format!("https://github.com{}", href)
+        };
+        out.push(AtomEntry {
+            tag: raw_tag.clone(),
+            version,
+            ver_tuple,
+            title: if title.is_empty() { raw_tag } else { title },
+            html_url,
+            updated,
+        });
+    }
+    out
+}
+
+async fn check_via_atom_feed(http: &reqwest::Client) -> Result<UpdateCheckResult, String> {
+    let feed_url = format!(
+        "https://github.com/{}/{}/releases.atom",
+        REPO_OWNER, REPO_NAME
+    );
+    let resp = http
+        .get(&feed_url)
+        .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
+        .header("Accept", "application/atom+xml, application/xml, text/xml")
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Network error while checking releases feed: {}", e))?;
+
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Err(
+            "Releases page unavailable (if the repository is Private, make it Public for in-app updates)."
+                .into(),
+        );
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub releases feed error: HTTP {}", status));
+    }
+
+    let xml = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed reading releases feed: {}", e))?;
+
+    let entries = parse_releases_atom(&xml);
+    let Some(best) = entries.into_iter().max_by_key(|e| e.ver_tuple) else {
+        return Ok(UpdateCheckResult::NoDesktopReleaseYet);
+    };
+
+    if is_newer(&best.version, CURRENT_VERSION) {
+        let candidate_name = format!("Morible-Desktop-v{}-windows-x64.exe", best.version);
+        let candidate_url = format!(
+            "https://github.com/{}/{}/releases/download/{}/{}",
+            REPO_OWNER, REPO_NAME, best.tag, candidate_name
+        );
+
+        let (download_url, asset_name, asset_size) = match http
+            .head(&candidate_url)
+            .header("User-Agent", format!("Morible-Desktop/{}", CURRENT_VERSION))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(head) if head.status().is_success() => {
+                let sz = head.content_length().unwrap_or(0);
+                (Some(candidate_url), Some(candidate_name), sz)
+            }
+            _ => (None, None, 0),
+        };
+
+        Ok(UpdateCheckResult::UpdateAvailable(ReleaseInfo {
+            tag: best.tag,
+            version: best.version,
+            name: best.title,
+            body: String::new(),
+            html_url: best.html_url,
+            published_at: best.updated,
+            download_url,
+            asset_name,
+            asset_size,
+        }))
+    } else {
+        Ok(UpdateCheckResult::UpToDate {
+            current: CURRENT_VERSION.to_string(),
+            latest: Some(best.version),
+        })
+    }
+}
+
 pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResult, String> {
     let api_url = format!(
         "https://api.github.com/repos/{}/{}/releases?per_page=20",
@@ -123,15 +284,16 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(12))
         .send()
-        .await
-        .map_err(|e| format!("Network error: {}", e))?;
+        .await;
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(_) => return check_via_atom_feed(http).await,
+    };
 
     let status = resp.status();
-    if status.as_u16() == 404 {
-        return Ok(UpdateCheckResult::NoDesktopReleaseYet);
-    }
-    if status.as_u16() == 403 || status.as_u16() == 429 {
-        return Err("GitHub API rate limit reached. Try again later or open Releases page.".into());
+    if status.as_u16() == 404 || status.as_u16() == 403 || status.as_u16() == 429 {
+        return check_via_atom_feed(http).await;
     }
     if !status.is_success() {
         return Err(format!("GitHub API error: HTTP {}", status));
@@ -418,5 +580,36 @@ mod tests {
         ];
         let picked = select_windows_exe_asset(&assets).unwrap();
         assert_eq!(picked.name, "Morible-Desktop-v0.3.0-windows-x64.exe");
+    }
+
+    #[test]
+    fn parse_atom_feed_extracts_latest_desktop_release() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>ArchiveTune v16.1.0 Personal</title>
+    <updated>2026-12-18T13:33:16Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Moonligh-arch/Morible/releases/tag/v16.1.0-personal.1"/>
+  </entry>
+  <entry>
+    <title>Morible Desktop v0.2.0</title>
+    <updated>2026-12-23T07:06:01Z</updated>
+    <link rel="alternate" type="text/html" href="/Moonligh-arch/Morible/releases/tag/desktop-v0.2.0"/>
+  </entry>
+  <entry>
+    <title>Morible Desktop v0.2.2</title>
+    <updated>2026-12-23T13:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/Moonligh-arch/Morible/releases/tag/desktop-v0.2.2"/>
+  </entry>
+</feed>"#;
+        let entries = parse_releases_atom(xml);
+        assert_eq!(entries.len(), 2);
+        let best = entries.into_iter().max_by_key(|e| e.ver_tuple).unwrap();
+        assert_eq!(best.tag, "desktop-v0.2.2");
+        assert_eq!(best.version, "0.2.2");
+        assert_eq!(
+            best.html_url,
+            "https://github.com/Moonligh-arch/Morible/releases/tag/desktop-v0.2.2"
+        );
     }
 }
