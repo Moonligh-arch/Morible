@@ -1,5 +1,7 @@
 <div align="center">
 
+  <img src="desktop/assets/icon.png" width="144" height="144" alt="Morible Logo" style="border-radius: 22%" />
+
   <h1>Morible</h1>
 
   <p align="center">
