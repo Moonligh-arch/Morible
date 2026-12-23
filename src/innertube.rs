@@ -196,7 +196,7 @@ impl InnerTubeClient {
             tokio::join!(quick_fut, videos_fut, artist1_fut, artist2_fut, editorial_fut);
 
         let mut seen_quick = HashSet::new();
-        let quick_picks: Vec<TrackItem> = quick_res
+        let mut quick_picks: Vec<TrackItem> = quick_res
             .unwrap_or_default()
             .into_iter()
             .filter(|t| {
@@ -204,8 +204,39 @@ impl InnerTubeClient {
                     && !disliked.contains(&t.video_id)
                     && seen_quick.insert(t.video_id.clone())
             })
-            .take(16)
+            .take(10)
             .collect();
+
+        if quick_picks.len() < 8 {
+            for (_, tracks) in [&art1_res, &art2_res].into_iter().flatten() {
+                for t in tracks {
+                    if quick_picks.len() >= 10 {
+                        break;
+                    }
+                    if !t.thumbnail.is_empty()
+                        && !disliked.contains(&t.video_id)
+                        && seen_quick.insert(t.video_id.clone())
+                    {
+                        quick_picks.push(t.clone());
+                    }
+                }
+            }
+        }
+        if quick_picks.len() < 8 {
+            if let Ok(sr) = self.search("top music hits", "songs", cookie).await {
+                for t in sr.tracks {
+                    if quick_picks.len() >= 10 {
+                        break;
+                    }
+                    if !t.thumbnail.is_empty()
+                        && !disliked.contains(&t.video_id)
+                        && seen_quick.insert(t.video_id.clone())
+                    {
+                        quick_picks.push(t);
+                    }
+                }
+            }
+        }
 
         let recommended_videos: Vec<TrackItem> = videos_res
             .map(|r| r.tracks)

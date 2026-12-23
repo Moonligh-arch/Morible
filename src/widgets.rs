@@ -170,6 +170,46 @@ pub fn m3_setting_divider(ui: &mut Ui, tokens: &ThemeTokens) {
     ui.add_space(6.0);
 }
 
+pub fn m3_playlist_row(
+    ui: &mut Ui,
+    name: &str,
+    track_count: i64,
+    covers: &[TextureHandle],
+    tokens: &ThemeTokens,
+) -> Response {
+    let w = ui.available_width().max(260.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(12), tokens.surface_container_highest);
+        }
+        let cover_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 20.0), vec2(40.0, 40.0));
+        paint_playlist_cover(ui, cover_rect, 8.0, covers, tokens);
+
+        let text_clip = Rect::from_min_max(
+            pos2(rect.left() + 56.0, rect.top()),
+            pos2(rect.right() - 12.0, rect.bottom()),
+        );
+        let painter = ui.painter().with_clip_rect(text_clip);
+        painter.text(
+            pos2(rect.left() + 58.0, rect.center().y - 8.5),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(14.0),
+            tokens.on_surface,
+        );
+        painter.text(
+            pos2(rect.left() + 58.0, rect.center().y + 9.0),
+            Align2::LEFT_CENTER,
+            format!("{} tracks", track_count),
+            FontId::proportional(12.0),
+            tokens.on_surface_variant,
+        );
+    }
+    response
+}
+
 pub fn m3_switch(ui: &mut Ui, on: &mut bool, tokens: &ThemeTokens) -> Response {
     let desired_size = vec2(48.0, 26.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -298,6 +338,84 @@ pub fn paint_artwork(
     }
 }
 
+pub fn paint_playlist_cover(
+    ui: &Ui,
+    rect: Rect,
+    rounding: f32,
+    covers: &[TextureHandle],
+    tokens: &ThemeTokens,
+) {
+    let r = rounding.round() as u8;
+    let cr = CornerRadius::same(r);
+    if covers.len() >= 4 {
+        ui.painter()
+            .rect_filled(rect, cr, tokens.surface_container_high);
+        let half = rect.size() * 0.5;
+        let q_rects = [
+            Rect::from_min_size(rect.left_top(), half),
+            Rect::from_min_size(pos2(rect.left() + half.x, rect.top()), half),
+            Rect::from_min_size(pos2(rect.left(), rect.top() + half.y), half),
+            Rect::from_min_size(rect.left_top() + half, half),
+        ];
+        let q_corners = [
+            CornerRadius {
+                nw: r,
+                ne: 0,
+                sw: 0,
+                se: 0,
+            },
+            CornerRadius {
+                nw: 0,
+                ne: r,
+                sw: 0,
+                se: 0,
+            },
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r,
+                se: 0,
+            },
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 0,
+                se: r,
+            },
+        ];
+        for i in 0..4 {
+            egui::Image::from_texture(&covers[i])
+                .fit_to_exact_size(q_rects[i].size())
+                .corner_radius(q_corners[i])
+                .paint_at(ui, q_rects[i]);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, tokens.outline_variant),
+            StrokeKind::Inside,
+        );
+    } else if let Some(first) = covers.first() {
+        paint_artwork(ui, rect, rounding, Some(first), tokens);
+    } else {
+        ui.painter()
+            .rect_filled(rect, cr, tokens.surface_container_high);
+        let icon_sz = (rect.width().min(rect.height()) * 0.42).clamp(16.0, 44.0);
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), vec2(icon_sz, icon_sz)),
+            IconKind::Playlist,
+            tokens.primary,
+        );
+        ui.painter().rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, tokens.outline_variant),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 pub fn wavy_slider(
     ui: &mut Ui,
     width: f32,
@@ -373,6 +491,43 @@ pub fn wavy_slider(
     new_ratio
 }
 
+pub fn m3_volume_slider(ui: &mut Ui, value: &mut f32, width: f32, tokens: &ThemeTokens) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(width.max(60.0), 22.0), Sense::click_and_drag());
+    let mut changed = false;
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let next = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let cy = rect.center().y;
+        let fill_x = rect.left() + value.clamp(0.0, 1.0) * rect.width();
+        let painter = ui.painter();
+        painter.line_segment(
+            [pos2(rect.left(), cy), pos2(rect.right(), cy)],
+            Stroke::new(4.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        );
+        if fill_x > rect.left() + 1.0 {
+            painter.line_segment(
+                [pos2(rect.left(), cy), pos2(fill_x, cy)],
+                Stroke::new(4.0_f32, tokens.primary),
+            );
+        }
+        let thumb_r = if response.hovered() || response.dragged() {
+            7.0
+        } else {
+            5.5
+        };
+        painter.circle_filled(pos2(fill_x, cy), thumb_r, tokens.primary);
+    }
+    changed
+}
+
 pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32) {
     if HAS_FLUENT_ICONS.load(Ordering::Relaxed) {
         let glyph = match kind {
@@ -399,7 +554,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             IconKind::Refresh => "\u{E72C}",
             IconKind::ThumbDown => "\u{E8E0}",
             IconKind::Plus => "\u{E710}",
-            IconKind::Playlist => "\u{E93F}",
+            IconKind::Playlist => "\u{E8FD}",
             IconKind::Volume => "\u{E767}",
             IconKind::Fullscreen => "\u{E740}",
             IconKind::Close => "\u{E711}",

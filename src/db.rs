@@ -24,6 +24,7 @@ pub struct PlaylistSummary {
     pub created_at: i64,
     pub track_count: i64,
     pub thumbnail: Option<String>,
+    pub cover_thumbnails: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,13 +471,33 @@ impl Db {
             .unwrap_or(0);
 
         let mut artist_scores: HashMap<String, i64> = HashMap::new();
+        let is_non_artist = |name: &str| -> bool {
+            let lower = name.trim().to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "unknown artist"
+                    | "youtube music"
+                    | "song"
+                    | "video"
+                    | "album"
+                    | "single"
+                    | "ep"
+                    | "audio"
+                    | "playlist"
+                    | "podcast"
+                    | "live"
+            ) || lower.ends_with("views")
+                || lower.ends_with("plays")
+                || lower.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && lower
+                        .chars()
+                        .nth(1)
+                        .is_some_and(|c| c == '.' || c.is_ascii_digit() || c == 'k' || c == 'm' || c == 'b' || c == ' ')
+        };
         let mut add_artist_weight = |raw_artist: &str, weight: i64| {
             for part in raw_artist.split([',', '&', '•']) {
                 let name = part.trim();
-                if name.is_empty()
-                    || name.eq_ignore_ascii_case("Unknown Artist")
-                    || name.eq_ignore_ascii_case("YouTube Music")
-                {
+                if name.is_empty() || is_non_artist(name) {
                     continue;
                 }
                 *artist_scores.entry(name.to_string()).or_insert(0) += weight;
@@ -556,27 +577,53 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT p.id, p.name, p.created_at,
-                        COUNT(pt.video_id) AS track_count,
-                        (SELECT thumbnail FROM playlist_tracks WHERE playlist_id = p.id ORDER BY position ASC LIMIT 1) AS thumb
+                "SELECT p.id, p.name, p.created_at, COUNT(pt.video_id) AS track_count
                  FROM playlists p
                  LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
                  GROUP BY p.id
                  ORDER BY p.created_at DESC",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
+        let base_rows = stmt
             .query_map([], |row| {
-                Ok(PlaylistSummary {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    created_at: row.get(2)?,
-                    track_count: row.get(3)?,
-                    thumbnail: row.get(4)?,
-                })
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
             })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+
+        let mut thumb_stmt = conn
+            .prepare(
+                "SELECT thumbnail FROM playlist_tracks
+                 WHERE playlist_id = ?1 AND TRIM(thumbnail) != ''
+                 ORDER BY position ASC
+                 LIMIT 4",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(base_rows.len());
+        for (id, name, created_at, track_count) in base_rows {
+            let covers: Vec<String> = thumb_stmt
+                .query_map(params![id], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            let thumbnail = covers.first().cloned();
+            out.push(PlaylistSummary {
+                id,
+                name,
+                created_at,
+                track_count,
+                thumbnail,
+                cover_thumbnails: covers,
+            });
+        }
+        Ok(out)
     }
 
     pub fn create_playlist(&self, name: &str) -> Result<PlaylistSummary, String> {
@@ -598,6 +645,7 @@ impl Db {
             created_at: ts,
             track_count: 0,
             thumbnail: None,
+            cover_thumbnails: Vec::new(),
         })
     }
 
@@ -893,6 +941,8 @@ mod tests {
         let pl = db.create_playlist("Chill").unwrap();
         db.add_to_playlist(pl.id, &track).unwrap();
         assert_eq!(db.get_playlist_tracks(pl.id).unwrap().len(), 1);
+        let listed = db.list_playlists().unwrap();
+        assert_eq!(listed[0].cover_thumbnails, vec![track.thumbnail.clone()]);
         db.remove_from_playlist(pl.id, "abc123").unwrap();
         assert!(db.get_playlist_tracks(pl.id).unwrap().is_empty());
         db.delete_playlist(pl.id).unwrap();
