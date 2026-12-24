@@ -5,17 +5,19 @@
   <h1>Morible</h1>
 
   <p align="center">
-    <strong>Cross-platform YouTube Music player monorepo — Native Android (Kotlin) &amp; Ultra-lightweight Pure-Rust Desktop (Windows).</strong>
+    <strong>Lightweight native YouTube Music player monorepo — 100% Pure-Rust Desktop (Windows) &amp; Kotlin Android.</strong>
     <br />
-    <em>Privacy-focused, ad-free playback, offline downloads, and expressive Material You design.</em>
+    <em>Built to stay fast, lean, and full-featured on older hardware — privacy-focused, ad-free, and offline-ready.</em>
   </p>
 
   <p align="center">
-    <a href="#features"><b>Features</b></a> •
-    <a href="#repository-structure"><b>Structure</b></a> •
-    <a href="#download"><b>Download</b></a> •
-    <a href="#build-from-source"><b>Build</b></a> •
-    <a href="#credits--license"><b>Credits &amp; License</b></a>
+    <a href="#-vision--philosophy"><b>Vision</b></a> •
+    <a href="#-project-progress"><b>Progress</b></a> •
+    <a href="#-features"><b>Features</b></a> •
+    <a href="#-download"><b>Download</b></a> •
+    <a href="#-build-from-source"><b>Build</b></a> •
+    <a href="#-reporting-bugs"><b>Bugs</b></a> •
+    <a href="#-credits-disclaimer--license"><b>License</b></a>
   </p>
 
   <p align="center">
@@ -30,7 +32,27 @@
 ---
 
 > [!IMPORTANT]
-> **Geographic Availability:** If YouTube Music is not supported in your region, a VPN or proxy set to a supported region may be required for initial catalog fetching.
+> **Geographic Availability:** If YouTube Music is unavailable in your region, configure a supported **Music Region** in Desktop **Settings** or use a VPN/proxy for initial catalog fetching.
+
+---
+
+## 🎯 Vision & Philosophy
+
+Most modern desktop music apps rely on Chromium/Electron wrappers that consume hundreds of megabytes of RAM just to play audio. **Morible** takes the opposite approach:
+
+- **As Light as Possible, Without Cutting Features:** Built with 100% native UI and decoding (`eframe`/`egui` + `symphonia` + Windows Media Foundation — zero WebView2, zero Electron) so older and modest machines can run smoothly alongside other work. No arbitrary hardware benchmarks — let the software prove itself on your machine.
+- **Low-RAM First, Customization When You Want It *(coming in v1.4)*:** Heavy visual embellishments stay completely off and unallocated by default for minimal memory/CPU footprint, while users on capable setups can unlock full visual customization on demand.
+- **Offline-First Playback:** Local downloaded audio and video always take priority before touching the network.
+
+---
+
+## 📊 Project Progress
+
+| Milestone | Status | Scope |
+|---|---|---|
+| **Desktop v1.0 – v1.3** | ✅ **Shipped** | Pure-Rust audio + anti-403 clients, fMP4 defragmenter & hardware-accelerated MP4 video (`Auto` / `144p`–`720p`), offline-first downloads & verification, 5-band EQ, synced lyrics, sidebar playlists, search history, clickable artist pages, 3-mode repeat (`Off` / `All` / `1 Song`), visual reversible shuffle, smart queue promote, playlist vs autoplay separation + Radio Mix, adaptive taste & region selector, in-app updater, and GitHub bug reporter. |
+| **Desktop v1.4** | 🚧 **Planned** | Native **Low-RAM default** engine (background memory/texture trim on minimize, static eco progress bar), **Customization Studio** (system/custom `.ttf` fonts, custom wallpaper + dimming, manual accents, customizable progress track & thumb styles), borderless Desktop UI/UX redesign (playlist/artist hero headers), and artist metadata cleanup (`-` fallback). |
+| **Android Low-RAM Focus** | 🔜 **Planned** | Memory tuning and slim foreground background playback service for entry-level Android devices. |
 
 ---
 
@@ -42,12 +64,12 @@
       <h3>🖥️ Morible Desktop (<code>desktop/</code>)</h3>
       <ul>
         <li><strong>100% Pure Rust:</strong> Native Windows UI with <code>eframe</code>/<code>egui</code> (zero WebView2 or Electron overhead)</li>
-        <li><strong>Resilient Playback Engine:</strong> Custom <code>symphonia</code> decoding + Windows Media Foundation MP4 video playback with anti-403 client fallback</li>
-        <li><strong>Material You &amp; Dynamic Color:</strong> Adaptive color extraction from album art, Pure Black AMOLED surface, and wavy expressive progress slider</li>
-        <li><strong>5-Band Real-Time Equalizer:</strong> Presets (Flat, Bass Boost, Vocal, Electronic, Acoustic) and per-band sliders</li>
-        <li><strong>Taste-Aware Autoplay:</strong> Personalized Quick Picks, Up Next queue, liked songs, playlists, and dislike filtering</li>
-        <li><strong>Offline Downloads &amp; Verification:</strong> Download audio or MP4 video with sidecar audio, integrity verification, and sorting</li>
-        <li><strong>Synced Lyrics &amp; In-App Updater:</strong> LrcLib synced lyrics and automatic update checks from GitHub Releases</li>
+        <li><strong>Audio &amp; Native MP4 Video Engine:</strong> <code>symphonia</code> audio decoding + custom Pure-Rust fMP4 defragmenter with Windows Media Foundation hardware decode, quality selector (<code>Auto</code>, <code>144p</code>, <code>360p</code>, <code>480p</code>, <code>720p</code>), live mini-player preview, and hot-swap audio output detection</li>
+        <li><strong>Smart Queue &amp; Playback Controls:</strong> 3-mode Repeat (<code>Off</code> / <code>All</code> / <code>1 Song</code>), reversible visual Shuffle, Smart Queue promote, Playlist vs Autoplay Radio Mix separation, and infinite lazy-load recommendations</li>
+        <li><strong>Discovery &amp; Local Taste Engine:</strong> Recency-weighted taste profile, Music Region selector (<code>Global</code>, <code>Indonesia</code>, <code>US</code>, <code>Japan</code>, <code>Korea</code>, <code>UK</code>), clickable artist profiles, and SQLite search history with scrollable keyboard navigation</li>
+        <li><strong>Material You &amp; 5-Band EQ:</strong> Dynamic color extraction from album art, Pure Black surface, presets (Flat, Bass Boost, Vocal, Electronic, Acoustic), and per-band sliders</li>
+        <li><strong>Offline-First Downloads:</strong> Download audio (<code>.m4a</code>) or video (<code>.mp4</code>) with sidecar audio and integrity verification</li>
+        <li><strong>Lyrics, Updater &amp; Bug Reporter:</strong> LrcLib synced lyrics, GitHub Releases in-app updater, and one-click <em>Report Bug on GitHub</em> / <em>Copy Diagnostics</em> (without personal data or cookies)</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -66,13 +88,29 @@
 
 ---
 
+## ⌨️ Keyboard Shortcuts (Desktop)
+
+| Shortcut | Action |
+|---|---|
+| `Space` | Play / Pause |
+| `←` / `→` | Previous / Next Track |
+| `L` | Like / Unlike current track |
+| `Q` | Toggle Now Playing &amp; Up Next Queue |
+| `Ctrl+K` | Focus Search Bar |
+| `↑` / `↓` / `PgUp` / `PgDn` + `Enter` | Navigate &amp; run search suggestions / history |
+| `Esc` | Close active modal, fullscreen video, or Now Playing |
+
+---
+
 ## 📁 Repository Structure
 
 ```text
 Morible/
 ├── android/               # Android app (Kotlin, Jetpack Compose, Gradle + submodules)
 ├── desktop/               # Windows Desktop app (100% Pure Rust, egui, rodio/symphonia, SQLite)
-├── .github/workflows/     # Separate CI/CD release workflows for Android APKs & Desktop EXE
+├── .github/
+│   ├── ISSUE_TEMPLATE/    # Bug report template for GitHub Issues
+│   └── workflows/         # Separate CI/CD release workflows for Android APKs & Desktop EXE
 ├── LICENSE                # GNU General Public License v3.0
 └── README.md
 ```
@@ -106,6 +144,16 @@ git submodule update --init --recursive
 cd android
 ./gradlew assembleGmsMobileUniversalRelease
 ```
+
+---
+
+## 🐛 Reporting Bugs
+
+Found a crash, playback error, or UI glitch on **Morible Desktop**?
+
+1. Open **Settings → Updates & About** (or click **Report Bug** directly on a playback error banner).
+2. Click **Report Bug on GitHub** to open a pre-filled issue with app version, OS, active audio/video settings, and last error — **zero cookies, account data, or local file paths are ever included**.
+3. Or click **Copy Diagnostics** to copy the diagnostic summary manually.
 
 ---
 
