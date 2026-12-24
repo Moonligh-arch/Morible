@@ -197,6 +197,11 @@ impl Db {
                 disliked_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS search_history (
+                query TEXT PRIMARY KEY,
+                searched_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -234,6 +239,7 @@ impl Db {
             ("default_video_mode", "auto"),
             ("autoplay_enabled", "true"),
             ("low_ram_mode", "false"),
+            ("music_region", "GLOBAL"),
         ];
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         for (k, v) in defaults {
@@ -520,6 +526,7 @@ impl Db {
             }
         };
 
+        let now = now_unix();
         for t in &liked {
             if !disliked.contains(&t.video_id) {
                 add_artist_weight(&t.artist, 4);
@@ -527,7 +534,15 @@ impl Db {
         }
         for (t, plays) in &stats {
             if !disliked.contains(&t.video_id) {
-                add_artist_weight(&t.artist, (*plays).min(8));
+                let age_secs = now.saturating_sub(t.timestamp);
+                let recency_weight = if age_secs <= 7 * 86_400 {
+                    ((*plays).min(8) * 2).max(2)
+                } else if age_secs <= 21 * 86_400 {
+                    ((*plays).min(8) * 3 / 2).max(1)
+                } else {
+                    (*plays).min(6).max(1)
+                };
+                add_artist_weight(&t.artist, recency_weight);
             }
         }
 
@@ -538,15 +553,49 @@ impl Db {
         top_artists.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
         top_artists.truncate(8);
 
+        let mut recent_stats: Vec<(StoredTrack, i64)> = stats
+            .iter()
+            .filter(|(t, _)| !disliked.contains(&t.video_id))
+            .cloned()
+            .collect();
+        recent_stats.sort_by(|(ta, pa), (tb, pb)| {
+            let score = |t: &StoredTrack, p: i64| -> i64 {
+                let age = now.saturating_sub(t.timestamp);
+                let boost = if age <= 3 * 86_400 {
+                    12
+                } else if age <= 14 * 86_400 {
+                    6
+                } else {
+                    0
+                };
+                p.min(8) + boost
+            };
+            score(tb, *pb)
+                .cmp(&score(ta, *pa))
+                .then_with(|| tb.timestamp.cmp(&ta.timestamp))
+        });
+
         let mut seen_seeds = HashSet::new();
         let mut seed_tracks = Vec::new();
-        for t in liked.iter().chain(stats.iter().map(|(s, _)| s)) {
-            if disliked.contains(&t.video_id) || !seen_seeds.insert(t.video_id.clone()) {
-                continue;
+        let mut ri = 0usize;
+        let mut li = 0usize;
+        while seed_tracks.len() < 8 && (ri < recent_stats.len() || li < liked.len()) {
+            if ri < recent_stats.len() {
+                let t = &recent_stats[ri].0;
+                ri += 1;
+                if !disliked.contains(&t.video_id) && seen_seeds.insert(t.video_id.clone()) {
+                    seed_tracks.push(t.clone());
+                }
             }
-            seed_tracks.push(t.clone());
-            if seed_tracks.len() >= 6 {
+            if seed_tracks.len() >= 8 {
                 break;
+            }
+            if li < liked.len() {
+                let t = &liked[li];
+                li += 1;
+                if !disliked.contains(&t.video_id) && seen_seeds.insert(t.video_id.clone()) {
+                    seed_tracks.push(t.clone());
+                }
             }
         }
 
@@ -915,6 +964,56 @@ impl Db {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn record_search_history(&self, query: &str) -> Result<(), String> {
+        let clean = query.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO search_history (query, searched_at) VALUES (?1, ?2)",
+            params![clean, now_unix()],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM search_history WHERE query NOT IN (
+                SELECT query FROM search_history ORDER BY searched_at DESC LIMIT 30
+            )",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_search_history(&self, limit: usize) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT query FROM search_history ORDER BY searched_at DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_search_history(&self, query: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute("DELETE FROM search_history WHERE query = ?1", params![query])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_search_history(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute("DELETE FROM search_history", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -983,11 +1082,25 @@ mod tests {
         assert_eq!(ver[0].status, "missing");
         assert_eq!(db.clean_missing_downloads().unwrap(), 1);
 
+        assert_eq!(
+            db.get_setting("music_region").unwrap().as_deref(),
+            Some("GLOBAL")
+        );
         db.set_setting("theme_mode", "pure_black").unwrap();
         assert_eq!(
             db.get_setting("theme_mode").unwrap().as_deref(),
             Some("pure_black")
         );
+
+        db.record_search_history("Rony Parulian").unwrap();
+        db.record_search_history("Dendi Nata").unwrap();
+        let sh = db.list_search_history(10).unwrap();
+        assert_eq!(sh.len(), 2);
+        assert!(sh.contains(&"Rony Parulian".to_string()));
+        db.delete_search_history("Dendi Nata").unwrap();
+        assert_eq!(db.list_search_history(10).unwrap().len(), 1);
+        db.clear_search_history().unwrap();
+        assert!(db.list_search_history(10).unwrap().is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

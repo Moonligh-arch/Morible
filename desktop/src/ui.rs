@@ -209,6 +209,7 @@ pub struct MoribleApp {
 
     search_query: String,
     search_filter: String,
+    search_history: Vec<String>,
     suggestions: Vec<String>,
     show_suggestions: bool,
     last_sug_query: String,
@@ -235,6 +236,7 @@ pub struct MoribleApp {
     queue: Vec<TrackItem>,
     queue_idx: Option<usize>,
     queue_source_label: String,
+    queue_unshuffled_order: Vec<String>,
     autoplay_seq: u64,
     autoplay_last_req: Instant,
     play_seq: u64,
@@ -340,6 +342,7 @@ impl MoribleApp {
         let liked_list = db.list_liked().unwrap_or_default();
         let liked_ids = liked_list.iter().map(|t| t.video_id.clone()).collect();
         let history_list = db.list_history(80).unwrap_or_default();
+        let search_history = db.list_search_history(10).unwrap_or_default();
         let playlists = db.list_playlists().unwrap_or_default();
         let downloads = db.list_downloads().unwrap_or_default();
 
@@ -373,6 +376,7 @@ impl MoribleApp {
             seed_rgb: DEFAULT_SEED_RGB,
             search_query: String::new(),
             search_filter: "all".into(),
+            search_history,
             suggestions: Vec::new(),
             show_suggestions: false,
             last_sug_query: String::new(),
@@ -394,6 +398,7 @@ impl MoribleApp {
             queue: Vec::new(),
             queue_idx: None,
             queue_source_label: "QUEUE".into(),
+            queue_unshuffled_order: Vec::new(),
             autoplay_seq: 0,
             autoplay_last_req: Instant::now() - Duration::from_secs(10),
             play_seq: 0,
@@ -444,6 +449,12 @@ impl MoribleApp {
             let list = AudioEngine::list_output_devices();
             let _ = tx_dev.send(BgEvent::AudioDevicesListed(list));
         });
+        let region = app
+            .settings
+            .get("music_region")
+            .cloned()
+            .unwrap_or_else(|| "GLOBAL".into());
+        app.innertube.set_region(&region);
         app.refresh_home();
         if app.bool_setting("auto_check_updates", true) {
             app.check_for_updates(false);
@@ -463,6 +474,38 @@ impl MoribleApp {
             .get(key)
             .map(|v| v == "true")
             .unwrap_or(default)
+    }
+
+    fn current_diagnostics(&self) -> String {
+        let ver = updater::display_version(CURRENT_VERSION);
+        let vmode = self
+            .settings
+            .get("default_video_mode")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let vqual = self
+            .settings
+            .get("video_quality")
+            .map(String::as_str)
+            .unwrap_or("auto");
+        let aqual = self
+            .settings
+            .get("audio_quality")
+            .map(String::as_str)
+            .unwrap_or("high");
+        let low_ram = self.bool_setting("low_ram_mode", false);
+        let region = self
+            .settings
+            .get("music_region")
+            .map(String::as_str)
+            .unwrap_or("GLOBAL");
+        let dev = self
+            .audio
+            .active_device_name()
+            .unwrap_or_else(|| "System Default".into());
+        let verr = self.video.last_error();
+        let last_err = self.media_error.as_deref().or(verr.as_deref());
+        build_bug_report_diagnostics(&ver, vmode, vqual, aqual, low_ram, region, &dev, last_err)
     }
 
     fn save_setting(&mut self, key: &str, value: &str) {
@@ -550,6 +593,8 @@ impl MoribleApp {
         if q.is_empty() {
             return;
         }
+        let _ = self.db.record_search_history(&q);
+        self.search_history = self.db.list_search_history(10).unwrap_or_default();
         self.tab = NavTab::Search;
         self.show_suggestions = false;
         self.selected_suggestion = None;
@@ -579,6 +624,42 @@ impl MoribleApp {
             let res = yt.get_collection(&browse_id, cookie.as_deref()).await;
             let _ = tx.send(BgEvent::CollectionLoaded(res));
         });
+    }
+
+    fn open_artist(&mut self, artist_name: String, artist_id: Option<String>) {
+        self.np_open = false;
+        self.video_fullscreen = false;
+        if let Some(aid) = artist_id.filter(|s| !s.trim().is_empty()) {
+            self.open_collection(aid);
+            return;
+        }
+        let clean = crate::innertube::clean_primary_artist_name(&artist_name);
+        if clean.is_empty() {
+            self.notify("Artist profile unavailable for this track");
+            return;
+        }
+        if self.tab != NavTab::Collection {
+            self.prev_tab = self.tab;
+        }
+        self.tab = NavTab::Collection;
+        self.local_playlist_id = None;
+        self.collection = None;
+        self.collection_loading = true;
+        let yt = self.innertube.clone();
+        let cookie = self.cookie();
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = match yt.resolve_artist_browse_id(&clean, cookie.as_deref()).await {
+                Some(bid) => yt.get_collection(&bid, cookie.as_deref()).await,
+                None => Err(format!("Artist '{}' not found on YouTube Music", clean)),
+            };
+            let _ = tx.send(BgEvent::CollectionLoaded(res));
+        });
+    }
+
+    fn select_queue_item(&mut self, idx: usize) {
+        self.queue_idx = promote_queue_selection(&mut self.queue, self.queue_idx, idx);
+        self.start_current_track();
     }
 
     fn open_local_playlist(&mut self, pl: &PlaylistSummary) {
@@ -623,11 +704,25 @@ impl MoribleApp {
         force_video: Option<bool>,
         source_label: Option<String>,
     ) {
+        self.queue_unshuffled_order.clear();
+        let mut active_track = track.clone();
         if let Some(items) = list {
             if !items.is_empty() {
                 self.queue = items;
                 self.queue_idx = Some(idx.min(self.queue.len() - 1));
                 self.queue_source_label = source_label.unwrap_or_else(|| "QUEUE".into());
+                if self.shuffle && self.queue.len() > 1 {
+                    let seed = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(1);
+                    let (orig, new_cur) = shuffle_main_queue(&mut self.queue, self.queue_idx, seed);
+                    self.queue_unshuffled_order = orig;
+                    self.queue_idx = new_cur;
+                    if let Some(cur_t) = self.queue_idx.and_then(|i| self.queue.get(i)) {
+                        active_track = cur_t.clone();
+                    }
+                }
             } else {
                 self.queue = vec![track.clone()];
                 self.queue_idx = Some(0);
@@ -651,12 +746,28 @@ impl MoribleApp {
             .unwrap_or("auto");
         let prefer_video = default_mode != "audio_only";
         let explicit_video = force_video == Some(true);
-        self.video_mode = force_video.unwrap_or_else(|| prefer_video && track.is_video);
-        self.current_track_has_video = track.is_video || explicit_video;
+        self.video_mode = force_video.unwrap_or_else(|| prefer_video && active_track.is_video);
+        self.current_track_has_video = active_track.is_video || explicit_video;
         if explicit_video {
             self.np_open = true;
         }
         self.start_current_track_inner(false, force_video);
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.shuffle = !self.shuffle;
+        if self.shuffle {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1);
+            let (orig, new_cur) = shuffle_main_queue(&mut self.queue, self.queue_idx, seed);
+            self.queue_unshuffled_order = orig;
+            self.queue_idx = new_cur;
+        } else if !self.queue_unshuffled_order.is_empty() {
+            let orig = std::mem::take(&mut self.queue_unshuffled_order);
+            self.queue_idx = unshuffle_main_queue(&mut self.queue, self.queue_idx, &orig);
+        }
     }
 
     fn sync_autoplay_queue_policy(&mut self) {
@@ -1146,29 +1257,20 @@ impl MoribleApp {
     }
 
     fn play_next(&mut self) {
+        self.play_next_inner(false);
+    }
+
+    fn play_next_inner(&mut self, from_track_end: bool) {
         if self.queue.is_empty() {
             return;
         }
-        if self.repeat == RepeatMode::One {
+        if from_track_end && self.repeat == RepeatMode::One {
             self.start_current_track();
             return;
         }
         let Some(idx) = self.queue_idx else {
             return;
         };
-        if self.shuffle && self.queue.len() > 1 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as usize)
-                .unwrap_or(1);
-            let mut next = nanos % self.queue.len();
-            if next == idx {
-                next = (next + 1) % self.queue.len();
-            }
-            self.queue_idx = Some(next);
-            self.start_current_track();
-            return;
-        }
         if idx + 1 < self.queue.len() {
             self.queue_idx = Some(idx + 1);
             self.start_current_track();
@@ -1680,34 +1782,67 @@ impl MoribleApp {
                 } else {
                     format!("{} • {}", track.artist, track.album)
                 };
-                let text_area = ui.allocate_ui_with_layout(
+                let can_artist = !crate::innertube::clean_primary_artist_name(&track.artist).is_empty();
+                let mut row_clicked = art_resp.clicked();
+                let mut artist_clicked = false;
+                let mut row_right_clicked = art_resp.secondary_clicked();
+                ui.allocate_ui_with_layout(
                     vec2(avail, 42.0),
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.set_width(avail);
                         ui.set_max_width(avail);
-                        ui.add(
+                        let title_resp = ui.add(
                             egui::Label::new(RichText::new(&track.title).size(14.0).strong().color(title_col))
                                 .truncate()
-                                .selectable(false),
+                                .selectable(false)
+                                .sense(Sense::click()),
                         );
-                        ui.add(
-                            egui::Label::new(RichText::new(&sub_text).size(12.0).color(tokens.on_surface_variant))
+                        let sub_hover = can_artist
+                            && ui.rect_contains_pointer(Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(avail, 18.0),
+                            ));
+                        let sub_rich = if sub_hover {
+                            RichText::new(&sub_text)
+                                .size(12.0)
+                                .color(tokens.primary)
+                                .underline()
+                        } else {
+                            RichText::new(&sub_text)
+                                .size(12.0)
+                                .color(tokens.on_surface_variant)
+                        };
+                        let mut sub_resp = ui.add(
+                            egui::Label::new(sub_rich)
                                 .truncate()
-                                .selectable(false),
+                                .selectable(false)
+                                .sense(Sense::click()),
                         );
+                        if can_artist {
+                            sub_resp = sub_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        if title_resp.clicked() {
+                            row_clicked = true;
+                        }
+                        if sub_resp.clicked() {
+                            if can_artist {
+                                artist_clicked = true;
+                            } else {
+                                row_clicked = true;
+                            }
+                        }
+                        if title_resp.secondary_clicked() || sub_resp.secondary_clicked() {
+                            row_right_clicked = true;
+                        }
                     },
                 );
-                let text_resp = ui.interact(
-                    text_area.response.rect,
-                    ui.id().with(("row_txt", compact, idx, &track.video_id)),
-                    Sense::click(),
-                );
 
-                if text_resp.clicked() || art_resp.clicked() {
+                if artist_clicked {
+                    self.open_artist(track.artist.clone(), track.artist_id.clone());
+                } else if row_clicked {
                     if compact {
-                        self.queue_idx = Some(idx.min(self.queue.len().saturating_sub(1)));
-                        self.start_current_track();
+                        self.select_queue_item(idx);
                     } else if let Some(lbl) = source_label {
                         self.play_track_from_source(
                             track.clone(),
@@ -1726,7 +1861,7 @@ impl MoribleApp {
                         );
                     }
                 }
-                if text_resp.secondary_clicked() || art_resp.secondary_clicked() {
+                if row_right_clicked {
                     self.action_track = Some(track.clone());
                 }
 
@@ -1752,7 +1887,12 @@ impl MoribleApp {
                     let liked = self.liked_ids.contains(&track.video_id);
                     let heart_icon = if liked { IconKind::Heart } else { IconKind::HeartOutline };
                     let heart_col = if liked { tokens.primary } else { tokens.on_surface_variant };
-                    if icon_button(ui, 28.0, heart_icon, heart_col, tokens.surface_container_high, "Like").clicked() {
+                    let heart_tip = if liked {
+                        "Liked — click to remove"
+                    } else {
+                        "Add to Liked Songs"
+                    };
+                    if icon_button(ui, 28.0, heart_icon, heart_col, tokens.surface_container_high, heart_tip).clicked() {
                         self.toggle_like(track);
                     }
 
@@ -2097,6 +2237,29 @@ impl MoribleApp {
                 });
             }
         } else {
+            if !self.search_history.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Recent Searches").size(17.0).strong().color(tokens.on_surface));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Clear").size(12.0).color(tokens.on_surface_variant)).fill(Color32::TRANSPARENT)).clicked() {
+                            let _ = self.db.clear_search_history();
+                            self.search_history.clear();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                let sh = self.search_history.clone();
+                ui.horizontal_wrapped(|ui| {
+                    for q in sh {
+                        if m3_chip(ui, &q, false, &tokens).clicked() {
+                            self.search_query = q;
+                            self.run_search();
+                        }
+                    }
+                });
+                ui.add_space(18.0);
+            }
+
             ui.label(RichText::new("Quick Explore").size(17.0).strong().color(tokens.on_surface));
             ui.add_space(8.0);
             let genres = [
@@ -2126,9 +2289,7 @@ impl MoribleApp {
                     ui.horizontal_wrapped(|ui| {
                         for a in home.taste.top_artists.iter().take(8) {
                             if m3_chip(ui, &a.name, false, &tokens).clicked() {
-                                self.search_query = a.name.clone();
-                                self.search_filter = "songs".into();
-                                self.run_search();
+                                self.open_artist(a.name.clone(), None);
                             }
                         }
                     });
@@ -2736,10 +2897,14 @@ impl MoribleApp {
                                 }
                                 if m3_button(ui, "Shuffle", false, &tokens).clicked() {
                                     self.shuffle = true;
+                                    let start_idx = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| (d.subsec_nanos() as usize) % col.tracks.len())
+                                        .unwrap_or(0);
                                     self.play_track_from_source(
-                                        col.tracks[0].clone(),
+                                        col.tracks[start_idx].clone(),
                                         Some(col.tracks.clone()),
-                                        0,
+                                        start_idx,
                                         None,
                                         Some(col_source.clone()),
                                     );
@@ -3106,6 +3271,32 @@ impl MoribleApp {
                 }
             });
             m3_setting_divider(ui, &tokens);
+
+            let region = self
+                .settings
+                .get("music_region")
+                .cloned()
+                .unwrap_or_else(|| "GLOBAL".into());
+            ui.label(RichText::new("Music Region (Discovery & Charts)").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (code, lbl) in [
+                    ("GLOBAL", "Global"),
+                    ("ID", "Indonesia"),
+                    ("US", "US"),
+                    ("JP", "Japan"),
+                    ("KR", "Korea"),
+                    ("GB", "UK"),
+                ] {
+                    if m3_chip(ui, lbl, region == code, &tokens).clicked() {
+                        self.save_setting("music_region", code);
+                        self.innertube.set_region(code);
+                        self.refresh_home();
+                        self.notify(format!("Region set to {}", lbl));
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
             ui.label(RichText::new("Optional YouTube Music Cookie").size(14.0).strong());
             ui.label(
                 RichText::new("Paste your browser cookie header if you want personalized YouTube Music library access")
@@ -3172,6 +3363,14 @@ impl MoribleApp {
                 }
                 if m3_button(ui, "Open GitHub Releases", false, &tokens).clicked() {
                     updater::open_url_in_browser(RELEASES_PAGE_URL);
+                }
+                if m3_button(ui, "Report Bug on GitHub", false, &tokens).clicked() {
+                    let url = build_github_bug_report_url(&self.current_diagnostics());
+                    updater::open_url_in_browser(&url);
+                }
+                if m3_button(ui, "Copy Diagnostics", false, &tokens).clicked() {
+                    ctx.copy_text(self.current_diagnostics());
+                    self.notify("Diagnostic info copied (no personal data included)");
                 }
             });
 
@@ -3344,32 +3543,65 @@ impl MoribleApp {
                         };
                         let meta_resp = ui.interact(r, ui.id().with("mini_art"), Sense::click());
                         let meta_w = (left_w - art_sz.x - 12.0).max(110.0);
+                        let mut open_np = meta_resp.clicked() && cur_track.is_some();
+                        let mut open_art: Option<(String, Option<String>)> = None;
                         ui.allocate_ui_with_layout(vec2(meta_w, 46.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_max_width(meta_w);
                             let title = cur_track.as_ref().map(|t| t.title.as_str()).unwrap_or("Nothing playing");
-                            let (sub_buf, sub_col) = if self.media_loading {
-                                (format!("Buffering {}%...", load_pct), tokens.primary)
-                            } else if self.media_error.is_some() {
-                                ("Playback failed (hover for details)".to_string(), tokens.error)
-                            } else {
-                                (
-                                    cur_track.as_ref().map(|t| t.artist.clone()).unwrap_or_else(|| "Pick a song or video".into()),
-                                    tokens.on_surface_variant,
-                                )
-                            };
-                            ui.add(egui::Label::new(RichText::new(title).strong().size(13.5)).truncate().selectable(false));
-                            let sub_lbl = ui.add(
-                                egui::Label::new(RichText::new(sub_buf).size(12.0).color(sub_col))
+                            let title_resp = ui.add(
+                                egui::Label::new(RichText::new(title).strong().size(13.5))
                                     .truncate()
-                                    .selectable(false),
+                                    .selectable(false)
+                                    .sense(Sense::click()),
                             );
+                            if title_resp.clicked() && cur_track.is_some() {
+                                open_np = true;
+                            }
+                            let (sub_buf, sub_col, can_artist) = if self.media_loading {
+                                (format!("Buffering {}%...", load_pct), tokens.primary, false)
+                            } else if self.media_error.is_some() {
+                                ("Playback failed (hover for details)".to_string(), tokens.error, false)
+                            } else if let Some(t) = cur_track.as_ref() {
+                                let valid = !crate::innertube::clean_primary_artist_name(&t.artist).is_empty();
+                                (t.artist.clone(), tokens.on_surface_variant, valid)
+                            } else {
+                                ("Pick a song or video".to_string(), tokens.on_surface_variant, false)
+                            };
+                            let sub_hover = can_artist
+                                && ui.rect_contains_pointer(Rect::from_min_size(
+                                    ui.cursor().min,
+                                    vec2(meta_w, 18.0),
+                                ));
+                            let sub_rich = if sub_hover {
+                                RichText::new(sub_buf).size(12.0).color(tokens.primary).underline()
+                            } else {
+                                RichText::new(sub_buf).size(12.0).color(sub_col)
+                            };
+                            let mut sub_lbl = ui.add(
+                                egui::Label::new(sub_rich)
+                                    .truncate()
+                                    .selectable(false)
+                                    .sense(Sense::click()),
+                            );
+                            if can_artist {
+                                sub_lbl = sub_lbl.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if sub_lbl.clicked() {
+                                    if let Some(t) = cur_track.as_ref() {
+                                        open_art = Some((t.artist.clone(), t.artist_id.clone()));
+                                    }
+                                }
+                            } else if sub_lbl.clicked() && cur_track.is_some() {
+                                open_np = true;
+                            }
                             if !self.media_loading {
                                 if let Some(ref err) = self.media_error {
                                     sub_lbl.on_hover_text(err);
                                 }
                             }
                         });
-                        if meta_resp.clicked() && cur_track.is_some() {
+                        if let Some((aname, aid)) = open_art {
+                            self.open_artist(aname, aid);
+                        } else if open_np {
                             self.np_open = !self.np_open;
                         }
                     });
@@ -3381,13 +3613,13 @@ impl MoribleApp {
                         ui.allocate_ui_with_layout(vec2(center_w, 38.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.set_height(38.0);
                             ui.add_space(((center_w - 116.0) * 0.5).max(0.0));
-                            if icon_button(ui, 30.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous").clicked() {
+                            if icon_button(ui, 30.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous Track").clicked() {
                                 self.play_prev();
                             }
                             if fab_play_button(ui, 36.0, playing, &tokens).clicked() {
                                 self.audio.toggle_pause();
                             }
-                            if icon_button(ui, 30.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next").clicked() {
+                            if icon_button(ui, 30.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next Track").clicked() {
                                 self.play_next();
                             }
                         });
@@ -3411,7 +3643,7 @@ impl MoribleApp {
 
                     // Right: Quick actions
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, 30.0, IconKind::Expand, tokens.on_surface_variant, tokens.surface_container_high, "Now Playing").clicked() {
+                        if icon_button(ui, 30.0, IconKind::Expand, tokens.on_surface_variant, tokens.surface_container_high, "Open Now Playing").clicked() {
                             self.np_open = !self.np_open;
                         }
                         if m3_volume_slider(ui, &mut self.volume, 88.0, &tokens) {
@@ -3420,20 +3652,27 @@ impl MoribleApp {
                         }
                         let vol_r = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover()).0;
                         paint_icon(ui.painter(), vol_r, IconKind::Volume, tokens.on_surface_variant);
+                        ui.interact(vol_r, ui.id().with("mini_vol_icon"), Sense::hover())
+                            .on_hover_text(format!("Volume: {:.0}%", self.volume * 100.0));
                         if let Some(t) = cur_track.as_ref() {
-                            if icon_button(ui, 28.0, IconKind::Queue, tokens.on_surface_variant, tokens.surface_container_high, "Queue").clicked() {
+                            if icon_button(ui, 28.0, IconKind::Queue, tokens.on_surface_variant, tokens.surface_container_high, "Up Next Queue (Q)").clicked() {
                                 self.np_open = true;
                                 self.np_right_tab = NpRightTab::Queue;
                             }
-                            if icon_button(ui, 28.0, IconKind::Lyrics, tokens.on_surface_variant, tokens.surface_container_high, "Lyrics").clicked() {
+                            if icon_button(ui, 28.0, IconKind::Lyrics, tokens.on_surface_variant, tokens.surface_container_high, "Synced Lyrics").clicked() {
                                 self.np_open = true;
                                 self.np_right_tab = NpRightTab::Lyrics;
                             }
-                            if icon_button(ui, 28.0, IconKind::MoreVert, tokens.on_surface_variant, tokens.surface_container_high, "Menu").clicked() {
+                            if icon_button(ui, 28.0, IconKind::MoreVert, tokens.on_surface_variant, tokens.surface_container_high, "Track Options").clicked() {
                                 self.action_track = Some(t.clone());
                             }
                             let liked = self.liked_ids.contains(&t.video_id);
-                            if icon_button(ui, 28.0, if liked { IconKind::Heart } else { IconKind::HeartOutline }, if liked { tokens.primary } else { tokens.on_surface_variant }, tokens.surface_container_high, "Like").clicked() {
+                            let heart_tip = if liked {
+                                "Liked — click to remove"
+                            } else {
+                                "Add to Liked Songs"
+                            };
+                            if icon_button(ui, 28.0, if liked { IconKind::Heart } else { IconKind::HeartOutline }, if liked { tokens.primary } else { tokens.on_surface_variant }, tokens.surface_container_high, heart_tip).clicked() {
                                 self.toggle_like(t);
                             }
                         }
@@ -3506,11 +3745,16 @@ impl MoribleApp {
                             self.playlist_modal_track = Some(track.clone());
                         }
                         if (self.current_track_has_video || self.video_mode)
-                            && m3_button(ui, "Save MP4", false, &tokens).clicked()
+                            && m3_button(ui, "Save MP4", false, &tokens)
+                                .on_hover_text("Download Video (.mp4)")
+                                .clicked()
                         {
                             self.start_download(track.clone(), "video");
                         }
-                        if m3_button(ui, "Save Audio", false, &tokens).clicked() {
+                        if m3_button(ui, "Save Audio", false, &tokens)
+                            .on_hover_text("Download Audio (.m4a)")
+                            .clicked()
+                        {
                             self.start_download(track.clone(), "audio");
                         }
                         if self.video_mode && icon_button(ui, 34.0, IconKind::Fullscreen, tokens.on_surface, tokens.surface_container_high, "Toggle Fullscreen Video").clicked() {
@@ -3519,7 +3763,8 @@ impl MoribleApp {
                     });
                 });
 
-                if let Some(ref err) = self.media_error {
+                if let Some(err) = self.media_error.clone() {
+                    let diag = self.current_diagnostics();
                     ui.add_space(8.0);
                     Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(120, 28, 36, 170))
@@ -3527,7 +3772,14 @@ impl MoribleApp {
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(format!("Playback error: {}", err)).size(12.5).color(tokens.on_surface));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Playback error: {}", err)).size(12.5).color(tokens.on_surface));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if m3_button(ui, "Report Bug", false, &tokens).clicked() {
+                                        updater::open_url_in_browser(&build_github_bug_report_url(&diag));
+                                    }
+                                });
+                            });
                         });
                 }
 
@@ -3581,6 +3833,7 @@ impl MoribleApp {
                                     ui.allocate_ui_with_layout(vec2(content_w, 48.0), Layout::left_to_right(Align::Center), |ui| {
                                         ui.set_height(48.0);
                                         let meta_w = (content_w - 48.0).max(120.0);
+                                        let mut np_open_artist = false;
                                         ui.allocate_ui_with_layout(
                                             vec2(meta_w, 48.0),
                                             Layout::top_down(Align::LEFT),
@@ -3592,26 +3845,53 @@ impl MoribleApp {
                                                         .truncate()
                                                         .selectable(false),
                                                 );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&track.artist)
-                                                            .size(13.5)
-                                                            .color(tokens.on_surface_variant),
-                                                    )
-                                                    .truncate()
-                                                    .selectable(false),
+                                                let can_artist = !crate::innertube::clean_primary_artist_name(&track.artist).is_empty();
+                                                let hovered_art = can_artist
+                                                    && ui.rect_contains_pointer(Rect::from_min_size(
+                                                        ui.cursor().min,
+                                                        vec2(meta_w, 20.0),
+                                                    ));
+                                                let art_rich = if hovered_art {
+                                                    RichText::new(&track.artist)
+                                                        .size(13.5)
+                                                        .color(tokens.primary)
+                                                        .underline()
+                                                } else {
+                                                    RichText::new(&track.artist)
+                                                        .size(13.5)
+                                                        .color(tokens.on_surface_variant)
+                                                };
+                                                let mut a_resp = ui.add(
+                                                    egui::Label::new(art_rich)
+                                                        .truncate()
+                                                        .selectable(false)
+                                                        .sense(Sense::click()),
                                                 );
+                                                if can_artist {
+                                                    a_resp = a_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                                    if a_resp.clicked() {
+                                                        np_open_artist = true;
+                                                    }
+                                                }
                                             },
                                         );
+                                        if np_open_artist {
+                                            self.open_artist(track.artist.clone(), track.artist_id.clone());
+                                        }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             let liked = self.liked_ids.contains(&track.video_id);
+                                            let np_heart_tip = if liked {
+                                                "Liked — click to remove (L)"
+                                            } else {
+                                                "Add to Liked Songs (L)"
+                                            };
                                             if icon_button(
                                                 ui,
                                                 36.0,
                                                 if liked { IconKind::Heart } else { IconKind::HeartOutline },
                                                 if liked { tokens.primary } else { tokens.on_surface_variant },
                                                 tokens.surface_container_high,
-                                                "Like (L)",
+                                                np_heart_tip,
                                             )
                                             .clicked()
                                             {
@@ -3659,20 +3939,31 @@ impl MoribleApp {
                                         ui.set_height(56.0);
                                         ui.add_space(((content_w - 238.0) * 0.5).max(0.0));
                                         let sh_col = if self.shuffle { tokens.primary } else { tokens.on_surface_variant };
-                                        if icon_button(ui, 34.0, IconKind::Shuffle, sh_col, tokens.surface_container_high, "Shuffle").clicked() {
-                                            self.shuffle = !self.shuffle;
+                                        let sh_tip = if self.shuffle { "Shuffle: On" } else { "Shuffle: Off" };
+                                        if icon_button(ui, 34.0, IconKind::Shuffle, sh_col, tokens.surface_container_high, sh_tip).clicked() {
+                                            self.toggle_shuffle();
                                         }
-                                        if icon_button(ui, 38.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Prev").clicked() {
+                                        if icon_button(ui, 38.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous Track").clicked() {
                                             self.play_prev();
                                         }
                                         if fab_play_button(ui, 54.0, playing, &tokens).clicked() {
                                             self.audio.toggle_pause();
                                         }
-                                        if icon_button(ui, 38.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next").clicked() {
+                                        if icon_button(ui, 38.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next Track").clicked() {
                                             self.play_next();
                                         }
                                         let rp_col = if self.repeat != RepeatMode::Off { tokens.primary } else { tokens.on_surface_variant };
-                                        if icon_button(ui, 34.0, IconKind::Repeat, rp_col, tokens.surface_container_high, "Repeat").clicked() {
+                                        let rp_icon = if self.repeat == RepeatMode::One {
+                                            IconKind::RepeatOne
+                                        } else {
+                                            IconKind::Repeat
+                                        };
+                                        let rp_tip = match self.repeat {
+                                            RepeatMode::Off => "Repeat: Off",
+                                            RepeatMode::All => "Repeat: All (Playlist)",
+                                            RepeatMode::One => "Repeat: 1 Song",
+                                        };
+                                        if icon_button(ui, 34.0, rp_icon, rp_col, tokens.surface_container_high, rp_tip).clicked() {
                                             self.repeat = match self.repeat {
                                                 RepeatMode::Off => RepeatMode::All,
                                                 RepeatMode::All => RepeatMode::One,
@@ -3717,7 +4008,12 @@ impl MoribleApp {
                                             if self.np_right_tab == NpRightTab::Queue {
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     let mut ap = self.bool_setting("autoplay_enabled", true);
-                                                    if m3_switch(ui, &mut ap, &tokens).changed() {
+                                                    let ap_tip = if ap {
+                                                        "Autoplay: On — continue with recommended songs after list ends"
+                                                    } else {
+                                                        "Autoplay: Off — only play this list"
+                                                    };
+                                                    if m3_switch(ui, &mut ap, &tokens).on_hover_text(ap_tip).changed() {
                                                         self.save_setting("autoplay_enabled", if ap { "true" } else { "false" });
                                                         self.sync_autoplay_queue_policy();
                                                     }
@@ -4018,11 +4314,12 @@ impl MoribleApp {
                         self.action_track = None;
                     }
 
-                    if track.artist_id.is_some() || track.album_id.is_some() {
+                    let has_artist = !crate::innertube::clean_primary_artist_name(&track.artist).is_empty();
+                    if has_artist || track.album_id.is_some() {
                         m3_setting_divider(ui, &tokens);
-                        if let Some(ref aid) = track.artist_id {
+                        if has_artist {
                             if m3_menu_item(ui, IconKind::MusicNote, "Go to Artist", false, &tokens).clicked() {
-                                self.open_collection(aid.clone());
+                                self.open_artist(track.artist.clone(), track.artist_id.clone());
                                 self.action_track = None;
                             }
                         }
@@ -4189,7 +4486,7 @@ impl eframe::App for MoribleApp {
         self.handle_shortcuts(ctx);
 
         if self.audio.is_finished() && !self.media_loading {
-            self.play_next();
+            self.play_next_inner(true);
         }
         if let Some(until) = self.sleep_until {
             if Instant::now() >= until {
@@ -4260,8 +4557,14 @@ impl eframe::App for MoribleApp {
                         } else {
                             Stroke::new(1.0_f32, tokens.outline_variant)
                         };
+                        let showing_history = self.search_query.trim().is_empty();
+                        let dropdown_items: Vec<String> = if showing_history {
+                            self.search_history.clone()
+                        } else {
+                            self.suggestions.clone()
+                        };
                         let (nav_down, nav_up, sug_enter) =
-                            if self.show_suggestions && !self.suggestions.is_empty() {
+                            if self.show_suggestions && !dropdown_items.is_empty() {
                                 ctx.input_mut(|i| {
                                     let d = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown)
                                         || i.consume_key(egui::Modifiers::NONE, Key::PageDown);
@@ -4273,14 +4576,14 @@ impl eframe::App for MoribleApp {
                             } else {
                                 (false, false, false)
                             };
-                        if nav_down && !self.suggestions.is_empty() {
-                            let len = self.suggestions.len();
+                        if nav_down && !dropdown_items.is_empty() {
+                            let len = dropdown_items.len();
                             self.selected_suggestion = Some(match self.selected_suggestion {
                                 Some(idx) => (idx + 1) % len,
                                 None => 0,
                             });
-                        } else if nav_up && !self.suggestions.is_empty() {
-                            let len = self.suggestions.len();
+                        } else if nav_up && !dropdown_items.is_empty() {
+                            let len = dropdown_items.len();
                             self.selected_suggestion = Some(match self.selected_suggestion {
                                 Some(0) | None => len - 1,
                                 Some(idx) => idx - 1,
@@ -4310,13 +4613,20 @@ impl eframe::App for MoribleApp {
                                         resp.request_focus();
                                         self.focus_search_next = false;
                                     }
+                                    if resp.gained_focus()
+                                        && self.search_query.trim().is_empty()
+                                        && !self.search_history.is_empty()
+                                    {
+                                        self.show_suggestions = true;
+                                        self.selected_suggestion = None;
+                                    }
                                     if !self.search_query.is_empty()
                                         && icon_button(ui, 22.0, IconKind::Close, tokens.on_surface_variant, tokens.surface_container_highest, "Clear").clicked()
                                     {
                                         self.search_query.clear();
                                         self.suggestions.clear();
                                         self.selected_suggestion = None;
-                                        self.show_suggestions = false;
+                                        self.show_suggestions = !self.search_history.is_empty();
                                     }
                                     resp
                                 })
@@ -4330,7 +4640,7 @@ impl eframe::App for MoribleApp {
                             let q = self.search_query.trim().to_string();
                             if q.is_empty() {
                                 self.suggestions.clear();
-                                self.show_suggestions = false;
+                                self.show_suggestions = !self.search_history.is_empty();
                             } else {
                                 self.show_suggestions = true;
                                 let yt = self.innertube.clone();
@@ -4345,7 +4655,7 @@ impl eframe::App for MoribleApp {
                         }
                         if sug_enter {
                             if let Some(idx) = self.selected_suggestion {
-                                if let Some(pick) = self.suggestions.get(idx).cloned() {
+                                if let Some(pick) = dropdown_items.get(idx).cloned() {
                                     self.search_query = pick;
                                 }
                             }
@@ -4359,7 +4669,7 @@ impl eframe::App for MoribleApp {
                         }
 
                         let mut sug_hovered = false;
-                        if self.show_suggestions && !self.suggestions.is_empty() {
+                        if self.show_suggestions && !dropdown_items.is_empty() {
                             let area_resp = egui::Area::new(egui::Id::new("search_sug_popup"))
                                 .order(egui::Order::Foreground)
                                 .fixed_pos(pill_resp.response.rect.left_bottom() + vec2(0.0, 6.0))
@@ -4370,56 +4680,124 @@ impl eframe::App for MoribleApp {
                                         .corner_radius(CornerRadius::same(16))
                                         .inner_margin(Margin::same(8))
                                         .show(ui, |ui| {
-                                            ui.set_width(pill_w.max(320.0));
-                                            for (idx, s) in self.suggestions.clone().into_iter().enumerate() {
-                                                let is_sel = self.selected_suggestion == Some(idx);
-                                                let item_w = ui.available_width().max(240.0);
-                                                let (s_rect, s_resp) =
-                                                    ui.allocate_exact_size(vec2(item_w, 36.0), Sense::click());
-                                                if is_sel || s_resp.hovered() {
-                                                    let fill = if is_sel {
-                                                        tokens.secondary_container
-                                                    } else {
-                                                        tokens.surface_container_highest
-                                                    };
-                                                    ui.painter().rect(
-                                                        s_rect,
-                                                        CornerRadius::same(10),
-                                                        fill,
-                                                        if is_sel {
-                                                            Stroke::new(1.0_f32, tokens.primary)
-                                                        } else {
-                                                            Stroke::NONE
-                                                        },
-                                                        egui::StrokeKind::Inside,
-                                                    );
-                                                }
-                                                let ir = Rect::from_center_size(
-                                                    pos_left_center(s_rect, 20.0),
-                                                    vec2(16.0, 16.0),
+                                            let popup_w = pill_w.max(320.0);
+                                            ui.set_width(popup_w);
+                                            ui.set_max_width(popup_w);
+                                            if showing_history {
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(popup_w, 26.0),
+                                                    Layout::left_to_right(Align::Center),
+                                                    |ui| {
+                                                        ui.set_width(popup_w);
+                                                        ui.set_height(26.0);
+                                                        ui.add_space(8.0);
+                                                        ui.label(
+                                                            RichText::new("Recent searches")
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(tokens.on_surface_variant),
+                                                        );
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui.add(egui::Button::new(RichText::new("Clear").size(11.5).color(tokens.primary)).fill(Color32::TRANSPARENT)).clicked() {
+                                                                let _ = self.db.clear_search_history();
+                                                                self.search_history.clear();
+                                                                self.show_suggestions = false;
+                                                            }
+                                                        });
+                                                    },
                                                 );
-                                                paint_icon(
-                                                    ui.painter(),
-                                                    ir,
-                                                    IconKind::Search,
-                                                    if is_sel { tokens.primary } else { tokens.on_surface_variant },
-                                                );
-                                                let clip = Rect::from_min_max(
-                                                    Pos2::new(s_rect.left() + 38.0, s_rect.top()),
-                                                    s_rect.right_bottom() - vec2(8.0, 0.0),
-                                                );
-                                                ui.painter().with_clip_rect(clip).text(
-                                                    pos_left_center(s_rect, 40.0),
-                                                    Align2::LEFT_CENTER,
-                                                    &s,
-                                                    FontId::proportional(13.5),
-                                                    if is_sel { tokens.on_secondary_container } else { tokens.on_surface },
-                                                );
-                                                if s_resp.clicked() {
-                                                    self.search_query = s;
-                                                    self.run_search();
-                                                }
+                                                ui.add_space(2.0);
                                             }
+                                            let needs_scroll = dropdown_items.len() > 5;
+                                            let scroll_reserve = if needs_scroll { 18.0 } else { 0.0 };
+                                            let row_w = (popup_w - scroll_reserve).max(220.0);
+                                            let del_slot = if showing_history { 34.0 } else { 0.0 };
+                                            let nav_moved = nav_down || nav_up;
+                                            ScrollArea::vertical()
+                                                .id_salt("search_sug_scroll")
+                                                .max_height(196.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                                    for (idx, s) in dropdown_items.clone().into_iter().enumerate() {
+                                                        let is_sel = self.selected_suggestion == Some(idx);
+                                                        let mut run_this = false;
+                                                        let mut del_this = false;
+                                                        ui.allocate_ui_with_layout(
+                                                            vec2(row_w, 36.0),
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.set_width(row_w);
+                                                                ui.set_height(36.0);
+                                                                let (s_rect, s_resp) = ui.allocate_exact_size(
+                                                                    vec2((row_w - del_slot).max(140.0), 36.0),
+                                                                    Sense::click(),
+                                                                );
+                                                                if is_sel && nav_moved {
+                                                                    s_resp.scroll_to_me(None);
+                                                                }
+                                                                if is_sel || s_resp.hovered() {
+                                                                    let fill = if is_sel {
+                                                                        tokens.secondary_container
+                                                                    } else {
+                                                                        tokens.surface_container_highest
+                                                                    };
+                                                                    ui.painter().rect(
+                                                                        s_rect,
+                                                                        CornerRadius::same(10),
+                                                                        fill,
+                                                                        if is_sel {
+                                                                            Stroke::new(1.0_f32, tokens.primary)
+                                                                        } else {
+                                                                            Stroke::NONE
+                                                                        },
+                                                                        egui::StrokeKind::Inside,
+                                                                    );
+                                                                }
+                                                                let ir = Rect::from_center_size(
+                                                                    pos_left_center(s_rect, 20.0),
+                                                                    vec2(16.0, 16.0),
+                                                                );
+                                                                paint_icon(
+                                                                    ui.painter(),
+                                                                    ir,
+                                                                    if showing_history { IconKind::Refresh } else { IconKind::Search },
+                                                                    if is_sel { tokens.primary } else { tokens.on_surface_variant },
+                                                                );
+                                                                let clip = Rect::from_min_max(
+                                                                    Pos2::new(s_rect.left() + 38.0, s_rect.top()),
+                                                                    s_rect.right_bottom() - vec2(8.0, 0.0),
+                                                                );
+                                                                ui.painter().with_clip_rect(clip).text(
+                                                                    pos_left_center(s_rect, 40.0),
+                                                                    Align2::LEFT_CENTER,
+                                                                    &s,
+                                                                    FontId::proportional(13.5),
+                                                                    if is_sel { tokens.on_secondary_container } else { tokens.on_surface },
+                                                                );
+                                                                if s_resp.clicked() {
+                                                                    run_this = true;
+                                                                }
+                                                                if showing_history {
+                                                                    if icon_button(ui, 24.0, IconKind::Close, tokens.on_surface_variant, tokens.surface_container_highest, "Remove").clicked() {
+                                                                        del_this = true;
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                        if del_this {
+                                                            let _ = self.db.delete_search_history(&s);
+                                                            self.search_history = self.db.list_search_history(10).unwrap_or_default();
+                                                            self.selected_suggestion = None;
+                                                            if self.search_history.is_empty() {
+                                                                self.show_suggestions = false;
+                                                            }
+                                                        } else if run_this {
+                                                            self.search_query = s;
+                                                            self.run_search();
+                                                        }
+                                                    }
+                                                });
                                         });
                                 });
                             sug_hovered = area_resp.response.hovered();
@@ -4871,4 +5249,262 @@ fn apply_egui_visuals(ctx: &egui::Context, tokens: &ThemeTokens) {
         v.selection.stroke = Stroke::new(1.0_f32, tokens.primary);
         s.visuals = v;
     });
+}
+
+fn promote_queue_selection(
+    queue: &mut Vec<TrackItem>,
+    cur_idx: Option<usize>,
+    picked_idx: usize,
+) -> Option<usize> {
+    if picked_idx >= queue.len() {
+        return cur_idx;
+    }
+    if let Some(cur) = cur_idx {
+        if picked_idx > cur + 1 {
+            let mut picked = queue.remove(picked_idx);
+            picked.is_autoplay = false;
+            let target = (cur + 1).min(queue.len());
+            queue.insert(target, picked);
+            return Some(target);
+        }
+    }
+    Some(picked_idx)
+}
+
+fn shuffle_main_queue(
+    queue: &mut Vec<TrackItem>,
+    cur_idx: Option<usize>,
+    seed: u64,
+) -> (Vec<String>, Option<usize>) {
+    let cur_vid = cur_idx
+        .and_then(|i| queue.get(i))
+        .map(|t| t.video_id.clone());
+    let mut main: Vec<TrackItem> = Vec::new();
+    let mut recs: Vec<TrackItem> = Vec::new();
+    for item in queue.drain(..) {
+        if item.is_autoplay {
+            recs.push(item);
+        } else {
+            main.push(item);
+        }
+    }
+    let orig_order: Vec<String> = main.iter().map(|t| t.video_id.clone()).collect();
+    if main.len() > 1 {
+        let cur_in_main = cur_vid
+            .as_deref()
+            .and_then(|v| main.iter().position(|t| t.video_id == v));
+        if let Some(pos) = cur_in_main {
+            main.swap(0, pos);
+            if main.len() > 2 {
+                let tail = &mut main[1..];
+                let before: Vec<String> = tail.iter().map(|t| t.video_id.clone()).collect();
+                let mut rng = seed | 1;
+                for i in (1..tail.len()).rev() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let j = rng as usize % (i + 1);
+                    tail.swap(i, j);
+                }
+                if tail
+                    .iter()
+                    .map(|t| t.video_id.as_str())
+                    .eq(before.iter().map(String::as_str))
+                {
+                    tail.rotate_left(1);
+                }
+            }
+        } else {
+            let before: Vec<String> = main.iter().map(|t| t.video_id.clone()).collect();
+            let mut rng = seed | 1;
+            for i in (1..main.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = rng as usize % (i + 1);
+                main.swap(i, j);
+            }
+            if main
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .eq(before.iter().map(String::as_str))
+            {
+                main.rotate_left(1);
+            }
+        }
+    }
+    queue.extend(main);
+    queue.extend(recs);
+    let new_cur = cur_vid
+        .as_deref()
+        .and_then(|v| queue.iter().position(|t| t.video_id == v))
+        .or_else(|| cur_idx.map(|i| i.min(queue.len().saturating_sub(1))));
+    (orig_order, new_cur)
+}
+
+fn unshuffle_main_queue(
+    queue: &mut Vec<TrackItem>,
+    cur_idx: Option<usize>,
+    orig_order: &[String],
+) -> Option<usize> {
+    let cur_vid = cur_idx
+        .and_then(|i| queue.get(i))
+        .map(|t| t.video_id.clone());
+    let mut main: Vec<TrackItem> = Vec::new();
+    let mut recs: Vec<TrackItem> = Vec::new();
+    for item in queue.drain(..) {
+        if item.is_autoplay {
+            recs.push(item);
+        } else {
+            main.push(item);
+        }
+    }
+    let mut restored: Vec<TrackItem> = Vec::with_capacity(main.len());
+    for vid in orig_order {
+        if let Some(pos) = main.iter().position(|t| &t.video_id == vid) {
+            restored.push(main.remove(pos));
+        }
+    }
+    restored.extend(main);
+    queue.extend(restored);
+    queue.extend(recs);
+    cur_vid
+        .as_deref()
+        .and_then(|v| queue.iter().position(|t| t.video_id == v))
+        .or_else(|| cur_idx.map(|i| i.min(queue.len().saturating_sub(1))))
+}
+
+fn build_bug_report_diagnostics(
+    version: &str,
+    video_mode: &str,
+    video_quality: &str,
+    audio_quality: &str,
+    low_ram: bool,
+    region: &str,
+    output_device: &str,
+    last_error: Option<&str>,
+) -> String {
+    let err_line = last_error
+        .map(|e| truncate_str(e.trim(), 220))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "App: Morible Desktop v{}\nOS: {} ({})\nRegion: {}\nVideo Mode: {} | Video Quality: {} | Audio Quality: {} | Low RAM: {}\nAudio Output: {}\nLast Error: {}",
+        version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        region,
+        video_mode,
+        video_quality,
+        audio_quality,
+        low_ram,
+        truncate_str(output_device.trim(), 80),
+        err_line
+    )
+}
+
+fn build_github_bug_report_url(diagnostics: &str) -> String {
+    let body = format!(
+        "## Deskripsi Masalah / Bug Description\nJelaskan apa yang terjadi:\n\n## Langkah Reproduksi\n1. \n2. \n\n## Info Diagnostik (Auto-filled)\n```text\n{}\n```",
+        diagnostics
+    );
+    let base = format!(
+        "https://github.com/{}/{}/issues/new",
+        updater::REPO_OWNER,
+        updater::REPO_NAME
+    );
+    url::Url::parse_with_params(
+        &base,
+        &[("labels", "bug"), ("title", "[Bug] "), ("body", body.as_str())],
+    )
+    .map(|u| u.into())
+    .unwrap_or_else(|_| format!("https://github.com/{}/{}/issues", updater::REPO_OWNER, updater::REPO_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_track(id: &str, auto: bool) -> TrackItem {
+        TrackItem {
+            video_id: id.into(),
+            title: id.into(),
+            artist: "Artist".into(),
+            artist_id: None,
+            album: String::new(),
+            album_id: None,
+            thumbnail: String::new(),
+            duration_secs: 180,
+            duration_text: "3:00".into(),
+            is_video: false,
+            is_autoplay: auto,
+        }
+    }
+
+    #[test]
+    fn smart_queue_promote_moves_bottom_track_below_current_without_splitting_autoplay() {
+        let mut q = vec![
+            mk_track("A", false),
+            mk_track("B", false),
+            mk_track("C", true),
+            mk_track("D", true),
+            mk_track("E", true),
+        ];
+        let next = promote_queue_selection(&mut q, Some(0), 4);
+        assert_eq!(next, Some(1));
+        let ids: Vec<&str> = q.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["A", "E", "B", "C", "D"]);
+        assert!(!q[1].is_autoplay);
+        assert!(!q[2].is_autoplay);
+        assert!(q[3].is_autoplay);
+    }
+
+    #[test]
+    fn bug_report_url_encodes_diagnostics_without_leaking_secrets() {
+        let diag = build_bug_report_diagnostics(
+            "1.3",
+            "auto",
+            "480",
+            "high",
+            false,
+            "ID",
+            "Headphones",
+            Some("Playback failed: 403"),
+        );
+        assert!(diag.contains("Morible Desktop v1.3"));
+        assert!(diag.contains("Region: ID"));
+        assert!(!diag.to_ascii_lowercase().contains("cookie"));
+        let url = build_github_bug_report_url(&diag);
+        assert!(url.starts_with("https://github.com/Moonligh-arch/Morible/issues/new?"));
+        assert!(url.contains("labels=bug"));
+        assert!(url.contains("Morible+Desktop+v1.3"));
+    }
+
+    #[test]
+    fn visual_shuffle_and_unshuffle_preserves_current_and_keeps_autoplay_at_bottom() {
+        let mut q = vec![
+            mk_track("1", false),
+            mk_track("2", false),
+            mk_track("3", false),
+            mk_track("4", false),
+            mk_track("R1", true),
+            mk_track("R2", true),
+        ];
+        // Playing track "2" (idx 1) when Shuffle turns ON
+        let (orig, cur_after_shuf) = shuffle_main_queue(&mut q, Some(1), 42);
+        assert_eq!(cur_after_shuf, Some(0));
+        assert_eq!(q[0].video_id, "2");
+        assert_eq!(q[4].video_id, "R1");
+        assert_eq!(q[5].video_id, "R2");
+        assert_ne!(
+            q[..4].iter().map(|t| t.video_id.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2", "3", "4"]
+        );
+
+        // Turn Shuffle OFF -> original 1,2,3,4 restored and playing "2" tracked at idx 1
+        let cur_restored = unshuffle_main_queue(&mut q, cur_after_shuf, &orig);
+        assert_eq!(cur_restored, Some(1));
+        let ids: Vec<&str> = q.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "2", "3", "4", "R1", "R2"]);
+    }
 }

@@ -28,6 +28,7 @@ pub enum IconKind {
     Queue,
     Shuffle,
     Repeat,
+    RepeatOne,
     Folder,
     Refresh,
     ThumbDown,
@@ -292,7 +293,7 @@ pub fn fab_play_button(
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(size * 0.48, size * 0.48));
     paint_icon(ui.painter(), icon_rect, icon, tokens.on_primary);
-    response
+    response.on_hover_text(if playing { "Pause (Space)" } else { "Play (Space)" })
 }
 
 pub fn artwork_box(
@@ -550,6 +551,7 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             IconKind::Queue => "\u{E90B}",
             IconKind::Shuffle => "\u{E8B1}",
             IconKind::Repeat => "\u{E8EE}",
+            IconKind::RepeatOne => "\u{E8ED}",
             IconKind::Folder => "\u{E8B7}",
             IconKind::Refresh => "\u{E72C}",
             IconKind::ThumbDown => "\u{E8E0}",
@@ -709,6 +711,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 4.0,
                 stroke,
                 egui::StrokeKind::Middle,
+            );
+        }
+        IconKind::RepeatOne => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.18, 0.28), p(0.82, 0.72)),
+                4.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "1",
+                FontId::proportional((w * 0.42).max(9.0)),
+                color,
             );
         }
         IconKind::Folder => {

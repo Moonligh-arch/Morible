@@ -75,6 +75,7 @@ pub struct CollectionPage {
 pub struct InnerTubeClient {
     http: reqwest::Client,
     visitor_data: RwLock<Option<String>>,
+    region: RwLock<String>,
 }
 
 impl InnerTubeClient {
@@ -82,7 +83,28 @@ impl InnerTubeClient {
         Self {
             http,
             visitor_data: RwLock::new(None),
+            region: RwLock::new("US".to_string()),
         }
+    }
+
+    pub fn set_region(&self, code: &str) {
+        let gl = match code.trim().to_ascii_uppercase().as_str() {
+            "ID" => "ID",
+            "JP" => "JP",
+            "KR" => "KR",
+            "GB" => "GB",
+            _ => "US",
+        };
+        if let Ok(mut g) = self.region.try_write() {
+            *g = gl.to_string();
+        }
+    }
+
+    pub fn region_code(&self) -> String {
+        self.region
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "US".to_string())
     }
 
     async fn post_web_remix(
@@ -92,10 +114,11 @@ impl InnerTubeClient {
         cookie: Option<&str>,
     ) -> Result<Value, String> {
         let vd = self.visitor_data.read().await.clone();
+        let gl = self.region_code();
         if let Some(obj) = body.as_object_mut() {
             obj.insert(
                 "context".into(),
-                WEB_REMIX.build_context(vd.as_deref(), "US", "en"),
+                WEB_REMIX.build_context(vd.as_deref(), &gl, "en"),
             );
         }
         let url = format!("{}?prettyPrint=false", WEB_REMIX.api_url(endpoint));
@@ -148,10 +171,36 @@ impl InnerTubeClient {
     ) -> Result<PersonalizedHome, String> {
         let taste = db.get_taste_profile()?;
         let disliked = db.list_disliked_ids()?;
+        let gl = self.region_code();
 
-        let seed_vid = taste.seed_tracks.first().map(|t| t.video_id.clone());
+        let rot = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 30) as usize)
+            .unwrap_or(0);
+
+        let seed_pool_len = taste.seed_tracks.len().min(4);
+        let seed_vid = if seed_pool_len > 0 {
+            taste
+                .seed_tracks
+                .get(rot % seed_pool_len)
+                .map(|t| t.video_id.clone())
+        } else {
+            None
+        };
         let top_artist_1 = taste.top_artists.first().map(|a| a.name.clone());
-        let top_artist_2 = taste.top_artists.get(1).map(|a| a.name.clone());
+        let top_artist_2 = if taste.top_artists.len() > 2 {
+            let tail = &taste.top_artists[1..];
+            Some(tail[rot % tail.len()].name.clone())
+        } else {
+            taste.top_artists.get(1).map(|a| a.name.clone())
+        };
+
+        let cold_query = match gl.as_str() {
+            "ID" => "top hits Indonesia",
+            "JP" => "top hits Japan",
+            "KR" => "K-Pop top hits",
+            _ => "top music hits",
+        };
 
         let quick_fut = async {
             if let Some(ref vid) = seed_vid {
@@ -161,7 +210,7 @@ impl InnerTubeClient {
                     }
                 }
             }
-            self.search("top music hits", "songs", cookie)
+            self.search(cold_query, "songs", cookie)
                 .await
                 .map(|r| r.tracks)
         };
@@ -169,7 +218,10 @@ impl InnerTubeClient {
         let video_query = top_artist_1
             .as_deref()
             .map(|a| format!("{} official music video", a))
-            .unwrap_or_else(|| "official music video".to_string());
+            .unwrap_or_else(|| match gl.as_str() {
+                "ID" => "musik video resmi indonesia".to_string(),
+                _ => "official music video".to_string(),
+            });
         let videos_fut = self.search(&video_query, "videos", cookie);
 
         let artist1_fut = async {
@@ -464,6 +516,68 @@ impl InnerTubeClient {
         let json = self.post_web_remix("next", body, cookie).await.ok()?;
         extract_official_counterpart(&json, video_id)
     }
+
+    pub async fn resolve_artist_browse_id(
+        &self,
+        artist_name: &str,
+        cookie: Option<&str>,
+    ) -> Option<String> {
+        let cleaned = clean_primary_artist_name(artist_name);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let sr = self.search(&cleaned, "artists", cookie).await.ok()?;
+        let low = cleaned.to_ascii_lowercase();
+        sr.cards
+            .iter()
+            .find(|c| (c.card_type == "artist" || c.id.starts_with("UC")) && c.title.trim().to_ascii_lowercase() == low)
+            .or_else(|| {
+                sr.cards
+                    .iter()
+                    .find(|c| c.card_type == "artist" || c.id.starts_with("UC"))
+            })
+            .map(|c| c.id.clone())
+    }
+}
+
+pub fn clean_primary_artist_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(stripped) = s.strip_suffix(" - Topic") {
+        s = stripped.trim();
+    }
+    for sep in [" • ", "•", " & ", ", ", " feat. ", " ft. ", " Feat. ", " Ft. "] {
+        if let Some((head, _)) = s.split_once(sep) {
+            s = head.trim();
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "" | "unknown artist" | "youtube music" | "song" | "video" | "you"
+    ) {
+        String::new()
+    } else {
+        s.to_string()
+    }
+}
+
+fn extract_artist_id_from_runs(val: Option<&Value>) -> Option<String> {
+    let runs = val?.get("runs")?.as_array()?;
+    for r in runs {
+        let bid = r
+            .pointer("/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str);
+        let pt = r
+            .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(b) = bid {
+            if pt == "MUSIC_PAGE_TYPE_ARTIST" || b.starts_with("UC") {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn runs_text(val: Option<&Value>) -> String {
@@ -730,6 +844,7 @@ fn parse_two_row_item(renderer: &Value) -> Option<HomeItem> {
             .unwrap_or(&subtitle)
             .trim()
             .to_string();
+        let artist_id = extract_artist_id_from_runs(renderer.get("subtitle"));
         return Some(HomeItem::Track(TrackItem {
             video_id: vid.to_string(),
             title,
@@ -738,7 +853,7 @@ fn parse_two_row_item(renderer: &Value) -> Option<HomeItem> {
             } else {
                 clean_artist
             },
-            artist_id: None,
+            artist_id,
             album: String::new(),
             album_id: None,
             thumbnail: thumb,
@@ -1054,7 +1169,9 @@ fn parse_panel_video_renderer(r: &Value) -> Option<TrackItem> {
     if video_id.is_empty() || title.is_empty() {
         return None;
     }
-    let byline = runs_text(r.get("longBylineText").or_else(|| r.get("shortBylineText")));
+    let byline_val = r.get("longBylineText").or_else(|| r.get("shortBylineText"));
+    let artist_id = extract_artist_id_from_runs(byline_val);
+    let byline = runs_text(byline_val);
     let parts: Vec<&str> = byline.split('•').map(str::trim).collect();
     let artist = parts.first().copied().unwrap_or("Unknown Artist").to_string();
     let album = parts.get(1).copied().unwrap_or("").to_string();
@@ -1072,7 +1189,7 @@ fn parse_panel_video_renderer(r: &Value) -> Option<TrackItem> {
         video_id,
         title,
         artist,
-        artist_id: None,
+        artist_id,
         album,
         album_id: None,
         thumbnail,
