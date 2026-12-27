@@ -91,6 +91,20 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool, String> {
+    let sql = format!("PRAGMA table_info({})", table);
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for r in rows {
+        if r.map_err(|e| e.to_string())? == col {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Db {
     pub fn open_default() -> Result<Self, String> {
         let dir = app_data_dir()?;
@@ -188,6 +202,8 @@ impl Db {
                 thumbnail TEXT NOT NULL DEFAULT '',
                 duration_secs INTEGER NOT NULL DEFAULT 0,
                 play_count INTEGER NOT NULL DEFAULT 1,
+                completed_count INTEGER NOT NULL DEFAULT 0,
+                skip_count INTEGER NOT NULL DEFAULT 0,
                 last_played_at INTEGER NOT NULL
             );
 
@@ -210,10 +226,37 @@ impl Db {
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {}", e))?;
 
-        let _ = conn.execute(
-            "ALTER TABLE downloads ADD COLUMN media_type TEXT NOT NULL DEFAULT 'audio'",
-            [],
-        );
+        if !table_has_column(&conn, "downloads", "media_type")? {
+            let _ = conn.execute(
+                "ALTER TABLE downloads ADD COLUMN media_type TEXT NOT NULL DEFAULT 'audio'",
+                [],
+            );
+        }
+
+        let need_completed = !table_has_column(&conn, "track_stats", "completed_count")?;
+        let need_skip = !table_has_column(&conn, "track_stats", "skip_count")?;
+        if need_completed || need_skip {
+            if path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+                let backup = path.with_file_name("morible.db.bak-v1.3");
+                if !backup.exists() {
+                    let _ = std::fs::copy(path, &backup);
+                }
+            }
+            if need_completed {
+                conn.execute(
+                    "ALTER TABLE track_stats ADD COLUMN completed_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migration completed_count failed: {}", e))?;
+            }
+            if need_skip {
+                conn.execute(
+                    "ALTER TABLE track_stats ADD COLUMN skip_count INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| format!("Migration skip_count failed: {}", e))?;
+            }
+        }
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -238,7 +281,7 @@ impl Db {
             ("download_dir", dl_default.as_str()),
             ("default_video_mode", "auto"),
             ("autoplay_enabled", "true"),
-            ("low_ram_mode", "false"),
+            ("low_ram_mode", "true"),
             ("music_region", "GLOBAL"),
         ];
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
@@ -453,6 +496,70 @@ impl Db {
         Ok(())
     }
 
+    pub fn record_track_completion(&self, track: &StoredTrack) -> Result<(), String> {
+        let now = now_unix();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO track_stats (video_id, title, artist, album, thumbnail, duration_secs, play_count, completed_count, skip_count, last_played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, ?7)
+             ON CONFLICT(video_id) DO UPDATE SET
+                title = excluded.title,
+                artist = excluded.artist,
+                completed_count = track_stats.completed_count + 1,
+                last_played_at = excluded.last_played_at",
+            params![
+                track.video_id,
+                track.title,
+                track.artist,
+                track.album,
+                track.thumbnail,
+                track.duration_secs,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_track_skip(&self, track: &StoredTrack) -> Result<(), String> {
+        let now = now_unix();
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO track_stats (video_id, title, artist, album, thumbnail, duration_secs, play_count, completed_count, skip_count, last_played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 1, ?7)
+             ON CONFLICT(video_id) DO UPDATE SET
+                skip_count = track_stats.skip_count + 1,
+                last_played_at = excluded.last_played_at",
+            params![
+                track.video_id,
+                track.title,
+                track.artist,
+                track.album,
+                track.thumbnail,
+                track.duration_secs,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_recent_played_ids(&self, within_secs: i64) -> Result<HashSet<String>, String> {
+        let cutoff = now_unix().saturating_sub(within_secs.max(0));
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT video_id FROM history WHERE played_at >= ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![cutoff], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut set = HashSet::new();
+        for item in rows {
+            set.insert(item.map_err(|e| e.to_string())?);
+        }
+        Ok(set)
+    }
+
     pub fn get_taste_profile(&self) -> Result<TasteProfile, String> {
         let liked = self.list_liked()?;
         let disliked = self.list_disliked_ids()?;
@@ -460,8 +567,10 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT video_id, title, artist, album, thumbnail, duration_secs, play_count, last_played_at
-                 FROM track_stats ORDER BY play_count DESC, last_played_at DESC LIMIT 40",
+                "SELECT video_id, title, artist, album, thumbnail, duration_secs, play_count, completed_count, skip_count, last_played_at
+                 FROM track_stats
+                 ORDER BY (play_count + completed_count * 3 - skip_count) DESC, last_played_at DESC
+                 LIMIT 60",
             )
             .map_err(|e| e.to_string())?;
         let stat_rows = stmt
@@ -474,13 +583,15 @@ impl Db {
                         album: row.get(3)?,
                         thumbnail: row.get(4)?,
                         duration_secs: row.get(5)?,
-                        timestamp: row.get(7)?,
+                        timestamp: row.get(9)?,
                     },
                     row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
-        let stats: Vec<(StoredTrack, i64)> = stat_rows
+        let stats: Vec<(StoredTrack, i64, i64, i64)> = stat_rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
 
@@ -493,33 +604,10 @@ impl Db {
             .unwrap_or(0);
 
         let mut artist_scores: HashMap<String, i64> = HashMap::new();
-        let is_non_artist = |name: &str| -> bool {
-            let lower = name.trim().to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "unknown artist"
-                    | "youtube music"
-                    | "song"
-                    | "video"
-                    | "album"
-                    | "single"
-                    | "ep"
-                    | "audio"
-                    | "playlist"
-                    | "podcast"
-                    | "live"
-            ) || lower.ends_with("views")
-                || lower.ends_with("plays")
-                || lower.chars().next().is_some_and(|c| c.is_ascii_digit())
-                    && lower
-                        .chars()
-                        .nth(1)
-                        .is_some_and(|c| c == '.' || c.is_ascii_digit() || c == 'k' || c == 'm' || c == 'b' || c == ' ')
-        };
         let mut add_artist_weight = |raw_artist: &str, weight: i64| {
             for part in raw_artist.split([',', '&', '•']) {
                 let name = part.trim();
-                if name.is_empty() || is_non_artist(name) {
+                if name.is_empty() || crate::innertube::is_placeholder_artist(name) {
                     continue;
                 }
                 *artist_scores.entry(name.to_string()).or_insert(0) += weight;
@@ -532,34 +620,38 @@ impl Db {
                 add_artist_weight(&t.artist, 4);
             }
         }
-        for (t, plays) in &stats {
+        for (t, plays, completed, skips) in &stats {
             if !disliked.contains(&t.video_id) {
+                let base = ((*plays).min(8) + (*completed).min(10) * 3 - (*skips).min(8)).max(0);
                 let age_secs = now.saturating_sub(t.timestamp);
                 let recency_weight = if age_secs <= 7 * 86_400 {
-                    ((*plays).min(8) * 2).max(2)
+                    base * 2
                 } else if age_secs <= 21 * 86_400 {
-                    ((*plays).min(8) * 3 / 2).max(1)
+                    base * 3 / 2
                 } else {
-                    (*plays).min(6).max(1)
+                    base
                 };
-                add_artist_weight(&t.artist, recency_weight);
+                if recency_weight > 0 {
+                    add_artist_weight(&t.artist, recency_weight);
+                }
             }
         }
 
         let mut top_artists: Vec<ArtistAffinity> = artist_scores
             .into_iter()
+            .filter(|(_, score)| *score > 0)
             .map(|(name, score)| ArtistAffinity { name, score })
             .collect();
         top_artists.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
         top_artists.truncate(8);
 
-        let mut recent_stats: Vec<(StoredTrack, i64)> = stats
+        let mut recent_stats: Vec<(StoredTrack, i64, i64, i64)> = stats
             .iter()
-            .filter(|(t, _)| !disliked.contains(&t.video_id))
+            .filter(|(t, _, _, _)| !disliked.contains(&t.video_id))
             .cloned()
             .collect();
-        recent_stats.sort_by(|(ta, pa), (tb, pb)| {
-            let score = |t: &StoredTrack, p: i64| -> i64 {
+        recent_stats.sort_by(|(ta, pa, ca, sa), (tb, pb, cb, sb)| {
+            let score = |t: &StoredTrack, p: i64, c: i64, s: i64| -> i64 {
                 let age = now.saturating_sub(t.timestamp);
                 let boost = if age <= 3 * 86_400 {
                     12
@@ -568,10 +660,10 @@ impl Db {
                 } else {
                     0
                 };
-                p.min(8) + boost
+                c.min(10) * 3 + p.min(8) - s.min(8) * 2 + boost
             };
-            score(tb, *pb)
-                .cmp(&score(ta, *pa))
+            score(tb, *pb, *cb, *sb)
+                .cmp(&score(ta, *pa, *ca, *sa))
                 .then_with(|| tb.timestamp.cmp(&ta.timestamp))
         });
 
@@ -781,6 +873,24 @@ impl Db {
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn is_video_referenced_locally(&self, video_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM downloads WHERE video_id = ?1
+                 UNION ALL
+                 SELECT 1 FROM liked_songs WHERE video_id = ?1
+                 UNION ALL
+                 SELECT 1 FROM playlist_tracks WHERE video_id = ?1
+                 LIMIT 1",
+                params![video_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(exists.is_some())
     }
 
     pub fn get_download(&self, video_id: &str) -> Result<Option<DownloadRecord>, String> {
@@ -1101,6 +1211,130 @@ mod tests {
         assert_eq!(db.list_search_history(10).unwrap().len(), 1);
         db.clear_search_history().unwrap();
         assert!(db.list_search_history(10).unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn idempotent_migration_adds_columns_and_creates_backup() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("morible_mig_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("morible.db");
+        let bak_path = dir.join("morible.db.bak-v1.3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE track_stats (
+                    video_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL DEFAULT '',
+                    thumbnail TEXT NOT NULL DEFAULT '',
+                    duration_secs INTEGER NOT NULL DEFAULT 0,
+                    play_count INTEGER NOT NULL DEFAULT 1,
+                    last_played_at INTEGER NOT NULL
+                );
+                INSERT INTO track_stats VALUES ('v1', 'Old Song', 'Old Artist', '', '', 200, 2, 100);",
+            )
+            .unwrap();
+        }
+
+        // First open: creates .bak-v1.3 and adds completed_count + skip_count
+        let db1 = Db::open_at(&db_path).expect("first migration open");
+        assert!(bak_path.is_file(), "backup morible.db.bak-v1.3 should exist");
+        drop(db1);
+
+        // Second open: strictly idempotent (no error)
+        let db2 = Db::open_at(&db_path).expect("second idempotent open");
+        let t_good = StoredTrack {
+            video_id: "v_good".into(),
+            title: "Good".into(),
+            artist: "Rony Parulian".into(),
+            album: String::new(),
+            thumbnail: String::new(),
+            duration_secs: 210,
+            timestamp: 0,
+        };
+        let t_skip = StoredTrack {
+            video_id: "v_skip".into(),
+            title: "Skip".into(),
+            artist: "Skipped Artist".into(),
+            album: String::new(),
+            thumbnail: String::new(),
+            duration_secs: 210,
+            timestamp: 0,
+        };
+
+        db2.record_track_completion(&t_good).unwrap();
+        // Completion MUST NOT auto-like the song
+        assert!(!db2.is_liked("v_good").unwrap());
+
+        db2.record_track_skip(&t_skip).unwrap();
+        db2.record_track_skip(&t_skip).unwrap();
+        db2.record_history(&t_good).unwrap();
+
+        let taste = db2.get_taste_profile().unwrap();
+        assert!(taste.top_artists.iter().any(|a| a.name == "Rony Parulian"));
+        assert!(!taste.top_artists.iter().any(|a| a.name == "Skipped Artist"));
+
+        let recent = db2.list_recent_played_ids(10_800).unwrap();
+        assert!(recent.contains("v_good"));
+
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_video_referenced_locally_protects_shared_covers() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("morible_ref_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::open_at(&path).unwrap();
+
+        let track = StoredTrack {
+            video_id: "vid_cov_1".into(),
+            title: "Cover Song".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            thumbnail: String::new(),
+            duration_secs: 180,
+            timestamp: 0,
+        };
+        assert!(!db.is_video_referenced_locally("vid_cov_1").unwrap());
+
+        db.upsert_download(&DownloadRecord {
+            video_id: "vid_cov_1".into(),
+            title: "Cover Song".into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            thumbnail: String::new(),
+            duration_secs: 180,
+            file_path: "Z:\\dummy.webm".into(),
+            mime_type: "audio/webm".into(),
+            media_type: "audio".into(),
+            size_bytes: 1234,
+            downloaded_at: 1,
+        })
+        .unwrap();
+        db.toggle_like(&track).unwrap();
+        let pl = db.create_playlist("Keep").unwrap();
+        db.add_to_playlist(pl.id, &track).unwrap();
+
+        // Still liked & in playlist after deleting download -> MUST stay protected
+        db.delete_download("vid_cov_1").unwrap();
+        assert!(db.is_video_referenced_locally("vid_cov_1").unwrap());
+
+        // Unlike, still in playlist -> STILL protected
+        db.toggle_like(&track).unwrap();
+        assert!(db.is_video_referenced_locally("vid_cov_1").unwrap());
+
+        // Remove from playlist -> now safe to remove cover
+        db.remove_from_playlist(pl.id, "vid_cov_1").unwrap();
+        assert!(!db.is_video_referenced_locally("vid_cov_1").unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -6,6 +6,7 @@ mod db;
 mod download;
 mod innertube;
 mod lyrics;
+mod mem;
 mod mp4_defrag;
 mod stream;
 mod theme;
@@ -36,7 +37,16 @@ fn load_app_icon() -> Option<egui::IconData> {
 fn main() -> eframe::Result<()> {
     updater::cleanup_old_binary();
 
+    let db = Arc::new(Db::open_default().expect("open SQLite database"));
+    let low_ram = db
+        .get_setting("low_ram_mode")
+        .ok()
+        .flatten()
+        .map(|v| v == "true")
+        .unwrap_or(true);
+
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(if low_ram { 2 } else { 4 })
         .enable_all()
         .build()
         .expect("create tokio runtime");
@@ -50,7 +60,6 @@ fn main() -> eframe::Result<()> {
         .build()
         .expect("build reqwest client");
 
-    let db = Arc::new(Db::open_default().expect("open SQLite database"));
     let innertube = Arc::new(InnerTubeClient::new(http.clone()));
     let resolver = Arc::new(StreamResolver::new(http.clone()));
     let audio = Arc::new(AudioEngine::new().expect("initialize audio output"));

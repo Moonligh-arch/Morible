@@ -11,7 +11,9 @@ use crate::innertube::{
 };
 use crate::lyrics::{fetch_lyrics, LyricsResult};
 use crate::stream::StreamResolver;
-use crate::theme::{extract_seed_from_image, ThemeTokens, DEFAULT_SEED_RGB};
+use crate::theme::{
+    extract_seed_from_image, resolve_accent_seed, ThemeTokens, ACCENT_PRESETS, DEFAULT_SEED_RGB,
+};
 use crate::updater::{
     self, ReleaseInfo, UpdateCheckResult, CURRENT_VERSION, RELEASES_PAGE_URL,
 };
@@ -19,7 +21,7 @@ use crate::video::VideoDecoder;
 use crate::widgets::{
     artwork_box, fab_play_button, icon_button, m3_button, m3_chip, m3_menu_item, m3_playlist_row,
     m3_setting_divider, m3_switch, m3_volume_slider, paint_artwork, paint_icon,
-    paint_playlist_cover, wavy_slider, IconKind, HAS_FLUENT_ICONS,
+    paint_playlist_cover, wavy_slider, IconKind, ProgressBarStyle, ThumbStyle, HAS_FLUENT_ICONS,
 };
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontData, FontDefinitions,
@@ -89,6 +91,8 @@ enum BgEvent {
         seq: u64,
         has_video: bool,
         is_video_active: bool,
+        resolved_author: Option<String>,
+        stream_format: Option<String>,
     },
     MediaFailed {
         seq: u64,
@@ -141,17 +145,23 @@ impl TexCache {
             order: VecDeque::new(),
             pending: HashSet::new(),
             failed: HashMap::new(),
-            max_items: max_items.max(64),
+            max_items: max_items.max(24),
         }
     }
 
     fn set_limit(&mut self, max_items: usize) {
-        self.max_items = max_items.max(64);
+        self.max_items = max_items.max(24);
         while self.order.len() > self.max_items {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
             }
         }
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.pending.clear();
     }
 
     fn get(&mut self, url: &str) -> Option<&TexEntry> {
@@ -244,8 +254,13 @@ pub struct MoribleApp {
     current_track_has_video: bool,
     pending_seek: Option<(u64, Duration, bool)>,
     seamless_switch_vid: Option<String>,
+    mini_scrub_preview: Option<f32>,
+    np_scrub_preview: Option<f32>,
     media_loading: bool,
     media_error: Option<String>,
+    current_stream_format: String,
+    active_listen_track: Option<TrackItem>,
+    active_listen_recorded: bool,
     stream_load_pct: Arc<AtomicU8>,
     shuffle: bool,
     repeat: RepeatMode,
@@ -261,6 +276,10 @@ pub struct MoribleApp {
     tex_cache: TexCache,
     video_tex: Option<TextureHandle>,
     video_last_seq: u64,
+    wallpaper_tex: Option<TextureHandle>,
+    wallpaper_loaded_path: String,
+    custom_font_input: String,
+    wallpaper_path_input: String,
 
     action_track: Option<TrackItem>,
     playlist_modal_track: Option<TrackItem>,
@@ -287,6 +306,10 @@ pub struct MoribleApp {
     cached_download_dir: String,
     cached_taste_counts: (i64, i64),
     volume_dirty: bool,
+    was_minimized: bool,
+    live_ram_mb: f64,
+    is_offline: bool,
+    quick_picks_scroll_x: f32,
 }
 
 impl MoribleApp {
@@ -306,7 +329,10 @@ impl MoribleApp {
 
         let settings = db.get_all_settings().unwrap_or_default();
         let pure_black = settings.get("theme_mode").is_some_and(|v| v == "pure_black");
-        let low_ram = settings.get("low_ram_mode").is_some_and(|v| v == "true");
+        let low_ram = settings
+            .get("low_ram_mode")
+            .map(|v| v == "true")
+            .unwrap_or(true);
         let download_dir_input = settings
             .get("download_dir")
             .cloned()
@@ -346,8 +372,10 @@ impl MoribleApp {
         let playlists = db.list_playlists().unwrap_or_default();
         let downloads = db.list_downloads().unwrap_or_default();
 
+        let custom_font_input = settings.get("custom_font_path").cloned().unwrap_or_default();
+        let wallpaper_path_input = settings.get("wallpaper_path").cloned().unwrap_or_default();
         let tokens = ThemeTokens::from_seed(DEFAULT_SEED_RGB, pure_black);
-        apply_egui_visuals(&cc.egui_ctx, &tokens);
+        apply_egui_visuals(&cc.egui_ctx, &tokens, 1.0, "comfortable");
 
         let mut app = Self {
             rt,
@@ -406,8 +434,13 @@ impl MoribleApp {
             current_track_has_video: false,
             pending_seek: None,
             seamless_switch_vid: None,
+            mini_scrub_preview: None,
+            np_scrub_preview: None,
             media_loading: false,
             media_error: None,
+            current_stream_format: "None".into(),
+            active_listen_track: None,
+            active_listen_recorded: false,
             stream_load_pct: Arc::new(AtomicU8::new(0)),
             shuffle: false,
             repeat: RepeatMode::Off,
@@ -418,9 +451,13 @@ impl MoribleApp {
             last_lyric_idx: None,
             sleep_until: None,
             sleep_mins_label: 0,
-            tex_cache: TexCache::new(if low_ram { 120 } else { 240 }),
+            tex_cache: TexCache::new(if low_ram { 48 } else { 240 }),
             video_tex: None,
             video_last_seq: 0,
+            wallpaper_tex: None,
+            wallpaper_loaded_path: String::new(),
+            custom_font_input,
+            wallpaper_path_input,
             action_track: None,
             playlist_modal_track: None,
             new_playlist_name: String::new(),
@@ -443,6 +480,10 @@ impl MoribleApp {
             cached_download_dir,
             cached_taste_counts,
             volume_dirty: false,
+            was_minimized: false,
+            live_ram_mb: crate::mem::current_working_set_mb(),
+            is_offline: false,
+            quick_picks_scroll_x: 0.0,
         };
         let tx_dev = app.tx.clone();
         app.rt.spawn_blocking(move || {
@@ -455,6 +496,7 @@ impl MoribleApp {
             .cloned()
             .unwrap_or_else(|| "GLOBAL".into());
         app.innertube.set_region(&region);
+        app.apply_customization(&cc.egui_ctx, !low_ram);
         app.refresh_home();
         if app.bool_setting("auto_check_updates", true) {
             app.check_for_updates(false);
@@ -493,7 +535,7 @@ impl MoribleApp {
             .get("audio_quality")
             .map(String::as_str)
             .unwrap_or("high");
-        let low_ram = self.bool_setting("low_ram_mode", false);
+        let low_ram = self.bool_setting("low_ram_mode", true);
         let region = self
             .settings
             .get("music_region")
@@ -505,7 +547,20 @@ impl MoribleApp {
             .unwrap_or_else(|| "System Default".into());
         let verr = self.video.last_error();
         let last_err = self.media_error.as_deref().or(verr.as_deref());
-        build_bug_report_diagnostics(&ver, vmode, vqual, aqual, low_ram, region, &dev, last_err)
+        let seek_calls = self.audio.seek_count();
+        let audio_fmt = format!(
+            "{} | Decoded: {}",
+            self.current_stream_format,
+            self.audio.active_format_label()
+        );
+        let ram_mb = if self.live_ram_mb > 0.0 {
+            self.live_ram_mb
+        } else {
+            crate::mem::current_working_set_mb()
+        };
+        build_bug_report_diagnostics(
+            &ver, vmode, vqual, aqual, low_ram, ram_mb, region, &dev, &audio_fmt, seek_calls, last_err,
+        )
     }
 
     fn save_setting(&mut self, key: &str, value: &str) {
@@ -514,14 +569,102 @@ impl MoribleApp {
     }
 
     fn rebuild_theme(&mut self, ctx: &egui::Context) {
-        let pure_black = self.settings.get("theme_mode").is_some_and(|v| v == "pure_black");
-        let seed = if self.bool_setting("dynamic_color", true) {
-            self.seed_rgb
+        let low_ram = self.bool_setting("low_ram_mode", true);
+        let bg_style = self
+            .settings
+            .get("bg_style")
+            .map(String::as_str)
+            .unwrap_or("solid");
+        let pure_black = self.settings.get("theme_mode").is_some_and(|v| v == "pure_black")
+            || (!low_ram && bg_style == "pure_black");
+        let dyn_col = self.bool_setting("dynamic_color", true);
+        let seed = if low_ram {
+            if dyn_col {
+                self.seed_rgb
+            } else {
+                DEFAULT_SEED_RGB
+            }
         } else {
-            DEFAULT_SEED_RGB
+            let preset = self
+                .settings
+                .get("accent_preset")
+                .map(String::as_str)
+                .unwrap_or("dynamic");
+            resolve_accent_seed(preset, self.seed_rgb, dyn_col)
+        };
+        let font_scale = if low_ram {
+            1.0
+        } else {
+            self.settings
+                .get("font_scale")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(1.0)
+                .clamp(0.85, 1.30)
+        };
+        let density = if low_ram {
+            "comfortable"
+        } else {
+            self.settings
+                .get("ui_density")
+                .map(String::as_str)
+                .unwrap_or("comfortable")
         };
         self.tokens = ThemeTokens::from_seed(seed, pure_black);
-        apply_egui_visuals(ctx, &self.tokens);
+        apply_egui_visuals(ctx, &self.tokens, font_scale, density);
+    }
+
+    fn apply_customization(&mut self, ctx: &egui::Context, reload_fonts: bool) {
+        let low_ram = self.bool_setting("low_ram_mode", true);
+        if low_ram {
+            self.wallpaper_tex = None;
+            self.wallpaper_loaded_path.clear();
+            if reload_fonts {
+                load_windows_fonts_custom(ctx, None);
+            }
+            self.rebuild_theme(ctx);
+            return;
+        }
+
+        if reload_fonts {
+            let choice = self
+                .settings
+                .get("font_family")
+                .map(String::as_str)
+                .unwrap_or("Segoe UI");
+            let custom = font_path_for_choice(choice, &self.custom_font_input);
+            load_windows_fonts_custom(ctx, custom.as_deref());
+        }
+
+        let bg_style = self
+            .settings
+            .get("bg_style")
+            .map(String::as_str)
+            .unwrap_or("solid");
+        if bg_style == "wallpaper" {
+            let path = self.wallpaper_path_input.trim().to_string();
+            if path.is_empty() {
+                self.wallpaper_tex = None;
+                self.wallpaper_loaded_path.clear();
+            } else if self.wallpaper_loaded_path != path || self.wallpaper_tex.is_none() {
+                if let Ok(img) = image::open(&path) {
+                    let resized = img.thumbnail(1920, 1080).to_rgba8();
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [resized.width() as usize, resized.height() as usize],
+                        resized.as_raw(),
+                    );
+                    self.wallpaper_tex =
+                        Some(ctx.load_texture("studio_wallpaper", ci, TextureOptions::LINEAR));
+                    self.wallpaper_loaded_path = path;
+                } else {
+                    self.wallpaper_tex = None;
+                    self.wallpaper_loaded_path.clear();
+                }
+            }
+        } else {
+            self.wallpaper_tex = None;
+            self.wallpaper_loaded_path.clear();
+        }
+        self.rebuild_theme(ctx);
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
@@ -823,8 +966,13 @@ impl MoribleApp {
             self.pending_seek = Some((seq, pos, was_playing));
             self.seamless_switch_vid = Some(track.video_id.clone());
         } else {
+            self.flush_listen_outcome(false);
+            self.active_listen_track = Some(track.clone());
+            self.active_listen_recorded = false;
             self.pending_seek = None;
             self.seamless_switch_vid = None;
+            self.mini_scrub_preview = None;
+            self.np_scrub_preview = None;
             self.last_lyric_idx = None;
             self.video.stop();
             self.video_tex = None;
@@ -885,7 +1033,7 @@ impl MoribleApp {
             .get("video_quality")
             .cloned()
             .unwrap_or_else(|| "auto".into());
-        let low_ram = self.bool_setting("low_ram_mode", false);
+        let low_ram = self.bool_setting("low_ram_mode", true);
         let max_vh = crate::stream::parse_video_max_height(&video_q, low_ram);
         let yt_cookie = self.cookie();
         let db = self.db.clone();
@@ -905,8 +1053,11 @@ impl MoribleApp {
                 if let Ok(Some(dl)) = db.get_download_by_type(&vid, "video") {
                     let p = PathBuf::from(&dl.file_path);
                     if p.is_file() {
-                        let sidecar = p.with_extension("m4a");
-                        let audio_path = if sidecar.is_file() { sidecar } else { p.clone() };
+                        let audio_path = ["webm", "m4a"]
+                            .into_iter()
+                            .map(|ext| p.with_extension(ext))
+                            .find(|sp| sp.is_file())
+                            .unwrap_or_else(|| p.clone());
                         let _ = tx2.send(BgEvent::MediaReady {
                             video_id: vid,
                             audio_path,
@@ -914,6 +1065,8 @@ impl MoribleApp {
                             seq,
                             has_video: true,
                             is_video_active: true,
+                            resolved_author: None,
+                            stream_format: None,
                         });
                         return;
                     }
@@ -924,10 +1077,13 @@ impl MoribleApp {
             if !explicit_video {
                 if let Ok(Some(dl)) = db.get_download(&vid) {
                     let p = PathBuf::from(&dl.file_path);
-                    let sidecar = p.with_extension("m4a");
+                    let sidecar = ["webm", "m4a"]
+                        .into_iter()
+                        .map(|ext| p.with_extension(ext))
+                        .find(|sp| sp.is_file());
                     let has_vid = dl.media_type == "video" && p.is_file();
-                    let audio_path = if dl.media_type == "video" && sidecar.is_file() {
-                        Some(sidecar)
+                    let audio_path = if dl.media_type == "video" && sidecar.is_some() {
+                        sidecar
                     } else if p.is_file() {
                         Some(p)
                     } else {
@@ -941,6 +1097,8 @@ impl MoribleApp {
                             seq,
                             has_video: has_vid || track_hint_video,
                             is_video_active: false,
+                            resolved_author: None,
+                            stream_format: None,
                         });
                         return;
                     }
@@ -961,27 +1119,34 @@ impl MoribleApp {
                         seq,
                         has_video: true,
                         is_video_active: true,
+                        resolved_author: None,
+                        stream_format: None,
                     });
                     return;
                 }
 
-                let va_path = cache_dir.join(format!("{}_va.m4a", vid));
                 let vv_path = cache_dir.join(format!("{}_vv_{}.mp4", vid, max_vh));
-                if va_path.is_file()
-                    && vv_path.is_file()
-                    && std::fs::metadata(&va_path).is_ok_and(|m| m.len() > 16_000)
-                    && std::fs::metadata(&vv_path).is_ok_and(|m| m.len() > 16_000)
-                {
-                    prune_stream_cache(&[&va_path, &vv_path]);
-                    let _ = tx2.send(BgEvent::MediaReady {
-                        video_id: vid,
-                        audio_path: va_path,
-                        video_path: Some(vv_path),
-                        seq,
-                        has_video: true,
-                        is_video_active: true,
-                    });
-                    return;
+                let cached_va = ["webm", "m4a"]
+                    .into_iter()
+                    .map(|ext| cache_dir.join(format!("{}_va.{}", vid, ext)))
+                    .find(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.len() > 16_000));
+                if let Some(va_path) = cached_va {
+                    if vv_path.is_file()
+                        && std::fs::metadata(&vv_path).is_ok_and(|m| m.len() > 16_000)
+                    {
+                        prune_stream_cache(&[&va_path, &vv_path]);
+                        let _ = tx2.send(BgEvent::MediaReady {
+                            video_id: vid,
+                            audio_path: va_path,
+                            video_path: Some(vv_path),
+                            seq,
+                            has_video: true,
+                            is_video_active: true,
+                            resolved_author: None,
+                            stream_format: None,
+                        });
+                        return;
+                    }
                 }
 
                 let resolved_pair = match resolver.resolve_native_video_pair(&vid, &quality, max_vh).await {
@@ -1018,6 +1183,8 @@ impl MoribleApp {
                         };
 
                         if let Some(video_s) = video_opt {
+                            let va_ext = crate::stream::audio_ext_for_mime(&audio_s.mime_type);
+                            let va_path = cache_dir.join(format!("{}_va.{}", vid, va_ext));
                             let va_tmp = va_path.with_extension("part");
                             let vv_tmp = vv_path.with_extension("part");
                             let total_est = audio_s.content_length.unwrap_or(0)
@@ -1066,6 +1233,8 @@ impl MoribleApp {
 
                             if tokio::try_join!(f_aud, f_vid).is_ok() {
                                 prune_stream_cache(&[&va_path, &vv_path]);
+                                let resolved_author = audio_s.author.clone().or_else(|| video_s.author.clone());
+                                let fmt_summary = audio_s.format_summary();
                                 let _ = tx2.send(BgEvent::MediaReady {
                                     video_id: vid.clone(),
                                     audio_path: va_path.clone(),
@@ -1073,6 +1242,8 @@ impl MoribleApp {
                                     seq,
                                     has_video: true,
                                     is_video_active: true,
+                                    resolved_author,
+                                    stream_format: Some(fmt_summary),
                                 });
                                 video_ok = true;
                                 break;
@@ -1102,6 +1273,7 @@ impl MoribleApp {
                             .is_ok()
                             {
                                 prune_stream_cache(&[&mux_path]);
+                                let fmt_summary = audio_s.format_summary();
                                 let _ = tx2.send(BgEvent::MediaReady {
                                     video_id: vid.clone(),
                                     audio_path: mux_path.clone(),
@@ -1109,6 +1281,8 @@ impl MoribleApp {
                                     seq,
                                     has_video: true,
                                     is_video_active: true,
+                                    resolved_author: audio_s.author.clone(),
+                                    stream_format: Some(fmt_summary),
                                 });
                                 video_ok = true;
                                 break;
@@ -1122,8 +1296,11 @@ impl MoribleApp {
             }
 
             // 4. Audio-only path (also clean fallback if MP4 stream failed)
-            let cache_path = cache_dir.join(format!("{}_a.m4a", vid));
-            if cache_path.is_file() && std::fs::metadata(&cache_path).is_ok_and(|m| m.len() > 16_000) {
+            let cached_audio = ["webm", "m4a", "mp3", "flac"]
+                .into_iter()
+                .map(|ext| cache_dir.join(format!("{}_a.{}", vid, ext)))
+                .find(|p| p.is_file() && std::fs::metadata(p).is_ok_and(|m| m.len() > 16_000));
+            if let Some(cache_path) = cached_audio {
                 prune_stream_cache(&[&cache_path]);
                 let _ = tx2.send(BgEvent::MediaReady {
                     video_id: vid,
@@ -1132,6 +1309,8 @@ impl MoribleApp {
                     seq,
                     has_video: track_hint_video,
                     is_video_active: false,
+                    resolved_author: None,
+                    stream_format: None,
                 });
                 return;
             }
@@ -1152,6 +1331,8 @@ impl MoribleApp {
                     }
                 };
 
+                let aud_ext = crate::stream::audio_ext_for_mime(&stream.mime_type);
+                let cache_path = cache_dir.join(format!("{}_a.{}", vid, aud_ext));
                 let tmp = cache_path.with_extension("part");
                 match crate::download::download_ranged_to_path(
                     &http2,
@@ -1171,6 +1352,7 @@ impl MoribleApp {
                 {
                     Ok(()) => {
                         prune_stream_cache(&[&cache_path]);
+                        let fmt_summary = stream.format_summary();
                         let _ = tx2.send(BgEvent::MediaReady {
                             video_id: vid,
                             audio_path: cache_path,
@@ -1178,6 +1360,8 @@ impl MoribleApp {
                             seq,
                             has_video: stream.has_video,
                             is_video_active: false,
+                            resolved_author: stream.author.clone(),
+                            stream_format: Some(fmt_summary),
                         });
                         return;
                     }
@@ -1196,6 +1380,34 @@ impl MoribleApp {
 
         if !seamless {
             self.maybe_fetch_autoplay();
+        }
+    }
+
+    fn flush_listen_outcome(&mut self, track_ended: bool) {
+        if self.active_listen_recorded {
+            return;
+        }
+        let Some(track) = self.active_listen_track.clone() else {
+            return;
+        };
+        let listened_secs = self.audio.position().as_secs_f32();
+        let dur_secs = self
+            .audio
+            .duration()
+            .map(|d| d.as_secs_f32())
+            .filter(|&s| s > 0.0)
+            .unwrap_or(track.duration_secs.max(0) as f32);
+
+        if (track_ended && dur_secs >= 30.0)
+            || classify_listen_outcome(listened_secs, dur_secs) == ListenOutcome::Completed
+        {
+            let _ = self.db.record_track_completion(&track_to_stored(&track));
+            self.active_listen_recorded = true;
+        } else if !track_ended
+            && classify_listen_outcome(listened_secs, dur_secs) == ListenOutcome::Skipped
+        {
+            let _ = self.db.record_track_skip(&track_to_stored(&track));
+            self.active_listen_recorded = true;
         }
     }
 
@@ -1235,6 +1447,7 @@ impl MoribleApp {
         if let Ok(dis) = self.db.list_disliked_ids() {
             exclude.extend(dis);
         }
+        let cooldown_ids = self.db.list_recent_played_ids(3 * 3600).unwrap_or_default();
         let taste = self.db.get_taste_profile().unwrap_or(TasteProfile {
             total_likes: 0,
             total_plays: 0,
@@ -1246,7 +1459,13 @@ impl MoribleApp {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let tracks = yt
-                .get_autoplay_tracks(&seed.video_id, &exclude, &taste, cookie.as_deref())
+                .get_autoplay_tracks(
+                    &seed.video_id,
+                    &exclude,
+                    &cooldown_ids,
+                    &taste,
+                    cookie.as_deref(),
+                )
                 .await
                 .unwrap_or_default();
             let _ = tx.send(BgEvent::AutoplayLoaded {
@@ -1352,6 +1571,66 @@ impl MoribleApp {
         });
     }
 
+    fn request_track_thumb(
+        &mut self,
+        video_id: &str,
+        url: &str,
+        large: bool,
+    ) -> Option<&TextureHandle> {
+        let local_cover = crate::download::local_cover_path(video_id);
+        let has_local = local_cover.is_file();
+        let sized = size_thumb_url(url, large);
+        let key = if sized.is_empty() {
+            if has_local {
+                format!("local:{}:{}", video_id, if large { "lg" } else { "sm" })
+            } else {
+                return None;
+            }
+        } else {
+            sized
+        };
+        if self.tex_cache.entries.contains_key(&key) {
+            return self.tex_cache.get(&key).map(|e| &e.handle);
+        }
+        if self
+            .tex_cache
+            .failed
+            .get(&key)
+            .is_some_and(|until| *until > Instant::now())
+        {
+            return None;
+        }
+        if !self.tex_cache.pending.contains(&key) {
+            self.tex_cache.pending.insert(key.clone());
+            let http = self.http.clone();
+            let tx = self.tx.clone();
+            let k = key.clone();
+            let low_ram = self.bool_setting("low_ram_mode", true);
+            let local_opt = has_local.then_some(local_cover);
+            let fetch_url = if key.starts_with("local:") {
+                String::new()
+            } else {
+                key
+            };
+            self.rt.spawn(async move {
+                match fetch_image_rgba(&http, &fetch_url, local_opt, large, low_ram).await {
+                    Ok((size, rgba, seed)) => {
+                        let _ = tx.send(BgEvent::ImageLoaded {
+                            url: k,
+                            size,
+                            rgba,
+                            seed,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = tx.send(BgEvent::ImageFailed(k));
+                    }
+                }
+            });
+        }
+        None
+    }
+
     fn request_thumb(&mut self, url: &str, large: bool) -> Option<&TextureHandle> {
         let sized = size_thumb_url(url, large);
         if sized.is_empty() {
@@ -1373,8 +1652,9 @@ impl MoribleApp {
             let http = self.http.clone();
             let tx = self.tx.clone();
             let u = sized.clone();
+            let low_ram = self.bool_setting("low_ram_mode", true);
             self.rt.spawn(async move {
-                match fetch_image_rgba(&http, &u, large).await {
+                match fetch_image_rgba(&http, &u, None, large, low_ram).await {
                     Ok((size, rgba, seed)) => {
                         let _ = tx.send(BgEvent::ImageLoaded {
                             url: u,
@@ -1392,6 +1672,20 @@ impl MoribleApp {
         None
     }
 
+    fn remove_offline_download(&mut self, video_id: &str) {
+        if let Ok(Some(path)) = self.db.delete_download(video_id) {
+            let p = PathBuf::from(&path);
+            let _ = std::fs::remove_file(&p);
+            for ext in ["webm", "m4a"] {
+                let sidecar = p.with_extension(ext);
+                let _ = std::fs::remove_file(sidecar);
+            }
+        }
+        crate::download::safe_delete_local_cover(&self.db, video_id);
+        self.refresh_local_lists();
+        self.verified_downloads = self.db.verify_downloads().ok();
+    }
+
     fn request_playlist_covers(&mut self, urls: &[String]) -> Vec<TextureHandle> {
         urls.iter()
             .take(4)
@@ -1405,14 +1699,25 @@ impl MoribleApp {
                 BgEvent::HomeLoaded(res) => {
                     self.home_loading = false;
                     match res {
-                        Ok(h) => self.home = Some(h),
-                        Err(e) => self.home_error = Some(e),
+                        Ok(h) => {
+                            self.is_offline = false;
+                            self.home_error = None;
+                            self.home = Some(h);
+                        }
+                        Err(e) => {
+                            self.is_offline = true;
+                            self.home = None;
+                            self.home_error = Some(e);
+                        }
                     }
                 }
                 BgEvent::SearchLoaded(res) => {
                     self.search_loading = false;
                     match res {
-                        Ok(sr) => self.search_results = Some(sr),
+                        Ok(sr) => {
+                            self.is_offline = false;
+                            self.search_results = Some(sr);
+                        }
                         Err(e) => self.notify(format!("Search failed: {}", e)),
                     }
                 }
@@ -1434,11 +1739,26 @@ impl MoribleApp {
                     seq,
                     has_video,
                     is_video_active,
+                    resolved_author,
+                    stream_format,
                 } => {
                     if seq == self.play_seq {
                         self.media_loading = false;
                         self.current_track_has_video = has_video || video_path.is_some();
                         self.video_mode = is_video_active && video_path.is_some();
+                        self.current_stream_format =
+                            stream_format.unwrap_or_else(|| "Local/Cached".into());
+
+                        if let Some(idx) = self.queue_idx {
+                            if let Some(t) = self.queue.get_mut(idx) {
+                                if t.video_id == video_id {
+                                    let _ = maybe_heal_track_artist(
+                                        &mut t.artist,
+                                        resolved_author.as_deref(),
+                                    );
+                                }
+                            }
+                        }
 
                         let resume = if let Some((p_seq, fallback_pos, was_playing)) = self.pending_seek.take() {
                             if p_seq == seq {
@@ -1537,9 +1857,10 @@ impl MoribleApp {
                     rgba,
                     seed,
                 } => {
-                    let is_cur_art = self
-                        .current_track()
-                        .is_some_and(|c| size_thumb_url(&c.thumbnail, true) == url);
+                    let is_cur_art = self.current_track().is_some_and(|c| {
+                        size_thumb_url(&c.thumbnail, true) == url
+                            || url == format!("local:{}:lg", c.video_id)
+                    });
                     if is_cur_art {
                         if let Some(s) = seed {
                             self.seed_rgb = s;
@@ -1716,13 +2037,18 @@ impl MoribleApp {
     }
 
     fn render_track_row(&mut self, ui: &mut Ui, track: &TrackItem, _queue_ctx: &[TrackItem], idx: usize, playlist_id: Option<i64>) {
-        self.render_track_row_ex(ui, track, &[], idx, playlist_id, false, None);
+        self.render_track_row_ex(ui, track, &[], idx, playlist_id, false, None, None);
     }
 
     fn render_track_row_list(&mut self, ui: &mut Ui, track: &TrackItem, queue_ctx: &[TrackItem], idx: usize, playlist_id: Option<i64>, source_label: &str) {
-        self.render_track_row_ex(ui, track, queue_ctx, idx, playlist_id, false, Some(source_label));
+        self.render_track_row_ex(ui, track, queue_ctx, idx, playlist_id, false, Some(source_label), None);
     }
 
+    fn render_track_row_numbered(&mut self, ui: &mut Ui, track: &TrackItem, queue_ctx: &[TrackItem], idx: usize, playlist_id: Option<i64>, source_label: &str) {
+        self.render_track_row_ex(ui, track, queue_ctx, idx, playlist_id, false, Some(source_label), Some(idx + 1));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_track_row_ex(
         &mut self,
         ui: &mut Ui,
@@ -1732,6 +2058,7 @@ impl MoribleApp {
         playlist_id: Option<i64>,
         compact: bool,
         source_label: Option<&str>,
+        track_number: Option<usize>,
     ) {
         let is_playing = self.current_track().is_some_and(|c| c.video_id == track.video_id);
         let tokens = self.tokens;
@@ -1749,6 +2076,7 @@ impl MoribleApp {
             174.0 + if playlist_id.is_some() { 34.0 } else { 0.0 }
         };
 
+        let num_reserve = if track_number.is_some() { 34.0 } else { 0.0 };
         let frame = Frame::NONE
             .fill(bg)
             .corner_radius(CornerRadius::same(12))
@@ -1758,9 +2086,22 @@ impl MoribleApp {
             ui.set_width(inner_w);
             ui.allocate_ui_with_layout(vec2(inner_w, 46.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_height(46.0);
+                if let Some(num) = track_number {
+                    let (n_rect, _) = ui.allocate_exact_size(vec2(28.0, 24.0), Sense::hover());
+                    let n_txt = if is_playing { "▶".to_string() } else { format!("{}", num) };
+                    let n_col = if is_playing { tokens.primary } else { tokens.on_surface_variant };
+                    ui.painter().text(
+                        n_rect.center(),
+                        Align2::CENTER_CENTER,
+                        n_txt,
+                        FontId::proportional(12.5),
+                        n_col,
+                    );
+                    ui.add_space(6.0);
+                }
                 let (art_rect, art_resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
                 let tex = if ui.is_rect_visible(art_rect.expand(160.0)) {
-                    self.request_thumb(&track.thumbnail, false).cloned()
+                    self.request_track_thumb(&track.video_id, &track.thumbnail, false).cloned()
                 } else {
                     None
                 };
@@ -1775,7 +2116,7 @@ impl MoribleApp {
                 }
 
                 ui.add_space(6.0);
-                let avail = (inner_w - 44.0 - right_reserve - 10.0).max(70.0);
+                let avail = (inner_w - num_reserve - 44.0 - right_reserve - 10.0).max(70.0);
                 let title_col = if is_playing { tokens.primary } else { tokens.on_surface };
                 let sub_text = if track.album.is_empty() || compact {
                     track.artist.clone()
@@ -2026,6 +2367,128 @@ impl MoribleApp {
         });
         ui.add_space(10.0);
 
+        if self.is_offline {
+            Frame::NONE
+                .fill(tokens.surface_container_high)
+                .stroke(Stroke::new(1.0_f32, tokens.outline_variant))
+                .corner_radius(CornerRadius::same(16))
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("● Offline")
+                                .size(13.0)
+                                .strong()
+                                .color(tokens.warning),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("No internet connection — showing your saved offline library")
+                                .size(13.5)
+                                .color(tokens.on_surface),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if m3_button(ui, "Retry", true, &tokens).clicked() {
+                                self.refresh_home();
+                            }
+                        });
+                    });
+                });
+            ui.add_space(16.0);
+
+            if !self.downloads.is_empty() {
+                ui.label(RichText::new("Offline Downloads").size(17.0).strong().color(tokens.on_surface));
+                ui.add_space(6.0);
+                let offline_tracks: Vec<TrackItem> = self
+                    .downloads
+                    .iter()
+                    .map(|d| TrackItem {
+                        video_id: d.video_id.clone(),
+                        title: d.title.clone(),
+                        artist: d.artist.clone(),
+                        artist_id: None,
+                        album: d.album.clone(),
+                        album_id: None,
+                        thumbnail: d.thumbnail.clone(),
+                        duration_secs: d.duration_secs,
+                        duration_text: fmt_secs(d.duration_secs),
+                        is_video: d.media_type == "video",
+                        is_autoplay: false,
+                    })
+                    .collect();
+                for (i, t) in offline_tracks.iter().enumerate() {
+                    self.render_track_row_list(ui, t, &offline_tracks, i, None, "OFFLINE DOWNLOADS");
+                }
+                ui.add_space(14.0);
+            } else {
+                Frame::NONE
+                    .fill(tokens.surface_container)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("No offline downloads saved yet. Download songs while online to listen anytime.")
+                                .size(13.5)
+                                .color(tokens.on_surface_variant),
+                        );
+                    });
+                ui.add_space(14.0);
+            }
+
+            if !self.playlists.is_empty() {
+                ui.label(RichText::new("Your Local Playlists").size(17.0).strong().color(tokens.on_surface));
+                ui.add_space(6.0);
+                let pls = self.playlists.clone();
+                ScrollArea::horizontal().id_salt("offline_home_pls").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for pl in &pls {
+                            Frame::NONE
+                                .fill(tokens.surface_container)
+                                .corner_radius(CornerRadius::same(16))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(148.0);
+                                        let (r, resp) = ui.allocate_exact_size(vec2(148.0, 148.0), Sense::click());
+                                        let covers = if ui.is_rect_visible(r.expand(160.0)) {
+                                            self.request_playlist_covers(&pl.cover_thumbnails)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        paint_playlist_cover(ui, r, 12.0, &covers, &tokens);
+                                        ui.add_space(8.0);
+                                        ui.label(RichText::new(truncate_str(&pl.name, 20)).strong().size(13.5));
+                                        ui.label(RichText::new(format!("{} tracks", pl.track_count)).size(12.0).color(tokens.on_surface_variant));
+                                        if resp.clicked() {
+                                            self.open_local_playlist(pl);
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+                ui.add_space(14.0);
+            }
+
+            let dl_ids: HashSet<String> = self.downloads.iter().map(|d| d.video_id.clone()).collect();
+            let offline_recent: Vec<TrackItem> = self
+                .history_list
+                .iter()
+                .filter(|h| dl_ids.contains(&h.video_id))
+                .take(12)
+                .cloned()
+                .map(stored_to_track)
+                .collect();
+            if !offline_recent.is_empty() {
+                ui.label(RichText::new("Recently Played (Offline Ready)").size(17.0).strong().color(tokens.on_surface));
+                ui.add_space(6.0);
+                for (i, t) in offline_recent.iter().enumerate() {
+                    self.render_track_row_list(ui, t, &offline_recent, i, None, "OFFLINE RECENT");
+                }
+            }
+            return;
+        }
+
         if let Some(home) = self.home.clone() {
             // Taste Profile summary bar
             if !home.taste.top_artists.is_empty() {
@@ -2042,27 +2505,77 @@ impl MoribleApp {
                 ui.add_space(12.0);
             }
 
-            // Quick Picks (dense 2-column grid — zero dead space)
+            // Quick Picks (20 songs: up to 4 columns × 5 rows horizontal slider with ‹ › controls)
             if !home.quick_picks.is_empty() {
-                ui.label(RichText::new("Quick Picks for You").size(17.0).strong().color(tokens.on_surface));
-                ui.add_space(6.0);
-                let picks = home.quick_picks.clone();
-                let cols = if ui.available_width() > 860.0 { 2 } else { 1 };
-                if cols == 2 {
-                    let half = picks.len().div_ceil(2);
-                    ui.columns(2, |columns| {
-                        for (i, t) in picks[..half].iter().enumerate() {
-                            self.render_track_row(&mut columns[0], t, &picks, i, None);
+                let picks: Vec<TrackItem> = home.quick_picks.iter().take(20).cloned().collect();
+                let avail_w = ui.available_width().max(320.0);
+                let col_w = ((avail_w - 24.0) * 0.48).clamp(320.0, 440.0);
+                let col_gap = 12.0_f32;
+                let step_w = col_w + col_gap;
+                let num_cols = picks.len().div_ceil(5).max(1);
+                let total_content_w =
+                    num_cols as f32 * col_w + (num_cols.saturating_sub(1)) as f32 * col_gap;
+                let max_scroll = (total_content_w - avail_w).max(0.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Quick Picks for You")
+                            .size(17.0)
+                            .strong()
+                            .color(tokens.on_surface),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let next_btn = egui::Button::new(RichText::new("›").size(16.0).strong())
+                            .fill(tokens.surface_container_high)
+                            .corner_radius(CornerRadius::same(14));
+                        if ui
+                            .add_enabled(self.quick_picks_scroll_x < max_scroll - 2.0, next_btn)
+                            .clicked()
+                        {
+                            self.quick_picks_scroll_x =
+                                (self.quick_picks_scroll_x + step_w).min(max_scroll);
                         }
-                        for (i, t) in picks[half..].iter().enumerate() {
-                            self.render_track_row(&mut columns[1], t, &picks, half + i, None);
+                        let prev_btn = egui::Button::new(RichText::new("‹").size(16.0).strong())
+                            .fill(tokens.surface_container_high)
+                            .corner_radius(CornerRadius::same(14));
+                        if ui
+                            .add_enabled(self.quick_picks_scroll_x > 2.0, prev_btn)
+                            .clicked()
+                        {
+                            self.quick_picks_scroll_x =
+                                (self.quick_picks_scroll_x - step_w).max(0.0);
                         }
                     });
-                } else {
-                    for (i, t) in picks.iter().enumerate() {
-                        self.render_track_row(ui, t, &picks, i, None);
-                    }
-                }
+                });
+                ui.add_space(6.0);
+                let scroll_out = ScrollArea::horizontal()
+                    .id_salt("quick_picks_slider")
+                    .horizontal_scroll_offset(self.quick_picks_scroll_x)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            for (c_idx, chunk) in picks.chunks(5).enumerate() {
+                                ui.allocate_ui_with_layout(
+                                    vec2(col_w, 5.0 * 60.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(col_w);
+                                        ui.set_max_width(col_w);
+                                        for (r_idx, t) in chunk.iter().enumerate() {
+                                            self.render_track_row(
+                                                ui,
+                                                t,
+                                                &picks,
+                                                c_idx * 5 + r_idx,
+                                                None,
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                    });
+                self.quick_picks_scroll_x = scroll_out.state.offset.x.clamp(0.0, max_scroll);
                 ui.add_space(16.0);
             }
 
@@ -2523,7 +3036,7 @@ impl MoribleApp {
                 ui.set_height(46.0);
                 let (art_rect, art_resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
                 let tex = if ui.is_rect_visible(art_rect.expand(160.0)) {
-                    self.request_thumb(&dl.thumbnail, false).cloned()
+                    self.request_track_thumb(&dl.video_id, &dl.thumbnail, false).cloned()
                 } else {
                     None
                 };
@@ -2540,7 +3053,13 @@ impl MoribleApp {
                 ui.add_space(6.0);
                 let avail = (inner_w - 44.0 - right_reserve - 10.0).max(70.0);
                 let title_col = if is_playing { tokens.primary } else { tokens.on_surface };
-                let fmt_tag = if dl.media_type == "video" { "MP4" } else { "M4A" };
+                let fmt_tag = if dl.media_type == "video" {
+                    "MP4"
+                } else if dl.mime_type.contains("webm") {
+                    "OPUS"
+                } else {
+                    "M4A"
+                };
                 let size_mb = dl.size_bytes.max(0) as f64 / (1024.0 * 1024.0);
                 let sub_text = format!("{} • {} • {:.1} MB", dl.artist, fmt_tag, size_mb);
                 let text_area = ui.allocate_ui_with_layout(
@@ -2586,13 +3105,7 @@ impl MoribleApp {
                         self.action_track = Some(track.clone());
                     }
                     if icon_button(ui, 28.0, IconKind::Close, tokens.on_surface_variant, tokens.surface_container_high, "Delete offline file").clicked() {
-                        if let Ok(Some(path)) = self.db.delete_download(&dl.video_id) {
-                            let sidecar = PathBuf::from(&path).with_extension("m4a");
-                            let _ = std::fs::remove_file(path);
-                            let _ = std::fs::remove_file(sidecar);
-                        }
-                        self.refresh_local_lists();
-                        self.verified_downloads = self.db.verify_downloads().ok();
+                        self.remove_offline_download(&dl.video_id);
                     }
                     if icon_button(ui, 30.0, IconKind::Play, tokens.primary, tokens.surface_container_high, "Play offline").clicked() {
                         self.play_track_from_source(
@@ -2772,7 +3285,7 @@ impl MoribleApp {
                                 ui.set_width(224.0);
                                 let (r, resp) = ui.allocate_exact_size(vec2(224.0, 126.0), Sense::click());
                                 let tex = if ui.is_rect_visible(r.expand(160.0)) {
-                                    self.request_thumb(&d.thumbnail, false).cloned()
+                                    self.request_track_thumb(&d.video_id, &d.thumbnail, false).cloned()
                                 } else {
                                     None
                                 };
@@ -2810,13 +3323,7 @@ impl MoribleApp {
                                         );
                                     }
                                     if m3_button(ui, "Delete", false, &tokens).clicked() {
-                                        if let Ok(Some(path)) = self.db.delete_download(&d.video_id) {
-                                            let sidecar = PathBuf::from(&path).with_extension("m4a");
-                                            let _ = std::fs::remove_file(path);
-                                            let _ = std::fs::remove_file(sidecar);
-                                        }
-                                        self.refresh_local_lists();
-                                        self.verified_downloads = self.db.verify_downloads().ok();
+                                        self.remove_offline_download(&d.video_id);
                                     }
                                 });
                             });
@@ -2839,11 +3346,6 @@ impl MoribleApp {
 
     fn render_collection(&mut self, ui: &mut Ui) {
         let tokens = self.tokens;
-        if m3_button(ui, "← Back", false, &tokens).clicked() {
-            self.tab = self.prev_tab;
-            return;
-        }
-        ui.add_space(10.0);
         if self.collection_loading {
             ui.spinner();
             return;
@@ -2852,77 +3354,158 @@ impl MoribleApp {
             return;
         };
 
-        Frame::NONE
-            .fill(tokens.surface_container)
-            .stroke(Stroke::new(1.0_f32, tokens.outline_variant))
-            .corner_radius(CornerRadius::same(18))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(pid) = self.local_playlist_id {
-                        let urls = self
-                            .playlists
-                            .iter()
-                            .find(|p| p.id == pid)
-                            .map(|p| p.cover_thumbnails.clone())
-                            .unwrap_or_default();
-                        let covers = self.request_playlist_covers(&urls);
-                        let (r, _) = ui.allocate_exact_size(vec2(140.0, 140.0), Sense::hover());
-                        paint_playlist_cover(ui, r, 14.0, &covers, &tokens);
-                    } else {
-                        let tex = self.request_thumb(&col.thumbnail, true).cloned();
-                        artwork_box(ui, vec2(140.0, 140.0), 14.0, tex.as_ref(), &tokens);
-                    }
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&col.title).size(24.0).strong());
-                        ui.label(RichText::new(&col.subtitle).size(13.5).color(tokens.on_surface_variant));
-                        ui.add_space(12.0);
-                        let col_source = if self.local_playlist_id.is_some() {
-                            format!("PLAYLIST • {}", col.title)
-                        } else {
-                            format!("COLLECTION • {}", col.title)
-                        };
-                        if !col.tracks.is_empty() {
-                            ui.horizontal(|ui| {
-                                if m3_button(ui, "Play All", true, &tokens).clicked() {
-                                    self.shuffle = false;
-                                    self.play_track_from_source(
-                                        col.tracks[0].clone(),
-                                        Some(col.tracks.clone()),
-                                        0,
-                                        None,
-                                        Some(col_source.clone()),
-                                    );
-                                }
-                                if m3_button(ui, "Shuffle", false, &tokens).clicked() {
-                                    self.shuffle = true;
-                                    let start_idx = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| (d.subsec_nanos() as usize) % col.tracks.len())
-                                        .unwrap_or(0);
-                                    self.play_track_from_source(
-                                        col.tracks[start_idx].clone(),
-                                        Some(col.tracks.clone()),
-                                        start_idx,
-                                        None,
-                                        Some(col_source.clone()),
-                                    );
-                                }
-                            });
-                        }
-                    });
-                });
-            });
+        let blend = |a: Color32, b: Color32, t: f32| -> Color32 {
+            let inv = 1.0 - t;
+            Color32::from_rgb(
+                (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+                (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+                (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+            )
+        };
+        let hero_top = blend(tokens.surface, tokens.primary_container, 0.42);
+        let hero_w = ui.available_width().max(360.0);
+        let hero_h = 204.0_f32;
+        let (hero_rect, _) = ui.allocate_exact_size(vec2(hero_w, hero_h), Sense::hover());
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(hero_rect.left_top(), hero_top);
+        mesh.colored_vertex(hero_rect.right_top(), hero_top);
+        mesh.colored_vertex(hero_rect.right_bottom(), tokens.surface);
+        mesh.colored_vertex(hero_rect.left_bottom(), tokens.surface);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(egui::Shape::mesh(mesh));
 
         let col_source = if self.local_playlist_id.is_some() {
             format!("PLAYLIST • {}", col.title)
         } else {
             format!("COLLECTION • {}", col.title)
         };
-        ui.add_space(14.0);
-        for (i, t) in col.tracks.iter().enumerate() {
-            self.render_track_row_list(ui, t, &col.tracks, i, self.local_playlist_id, &col_source);
+        let kind_badge = if self.local_playlist_id.is_some() {
+            "LOCAL PLAYLIST"
+        } else if col.browse_id.starts_with("UC") {
+            "ARTIST"
+        } else if col.browse_id.starts_with("MPREb_") {
+            "ALBUM"
+        } else {
+            "PLAYLIST"
+        };
+        let total_secs: i64 = col.tracks.iter().map(|t| t.duration_secs.max(0)).sum();
+        let meta_line = if !col.tracks.is_empty() && total_secs > 0 {
+            let mins = total_secs / 60;
+            if col.subtitle.is_empty() {
+                format!("{} tracks • {} min", col.tracks.len(), mins)
+            } else {
+                format!("{} • {} tracks • {} min", col.subtitle, col.tracks.len(), mins)
+            }
+        } else {
+            col.subtitle.clone()
+        };
+
+        let inner_hero = hero_rect.shrink2(vec2(16.0, 18.0));
+        let mut hero_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_hero)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if let Some(pid) = self.local_playlist_id {
+            let urls = self
+                .playlists
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.cover_thumbnails.clone())
+                .unwrap_or_default();
+            let covers = self.request_playlist_covers(&urls);
+            let (r, _) = hero_ui.allocate_exact_size(vec2(168.0, 168.0), Sense::hover());
+            paint_playlist_cover(&mut hero_ui, r, 14.0, &covers, &tokens);
+        } else {
+            let tex = self.request_thumb(&col.thumbnail, true).cloned();
+            artwork_box(&mut hero_ui, vec2(168.0, 168.0), 14.0, tex.as_ref(), &tokens);
+        }
+        hero_ui.add_space(20.0);
+        hero_ui.vertical(|ui| {
+            ui.label(
+                RichText::new(kind_badge)
+                    .size(11.0)
+                    .strong()
+                    .color(tokens.primary),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&col.title)
+                        .size(28.0)
+                        .strong()
+                        .color(tokens.on_surface),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            if !meta_line.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(meta_line)
+                        .size(13.0)
+                        .color(tokens.on_surface_variant),
+                );
+            }
+            if !col.tracks.is_empty() {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if fab_play_button(ui, 44.0, false, &tokens).clicked() {
+                        self.shuffle = false;
+                        self.play_track_from_source(
+                            col.tracks[0].clone(),
+                            Some(col.tracks.clone()),
+                            0,
+                            None,
+                            Some(col_source.clone()),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    if m3_button(ui, "Shuffle", false, &tokens).clicked() {
+                        self.shuffle = true;
+                        let start_idx = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| (d.subsec_nanos() as usize) % col.tracks.len())
+                            .unwrap_or(0);
+                        self.play_track_from_source(
+                            col.tracks[start_idx].clone(),
+                            Some(col.tracks.clone()),
+                            start_idx,
+                            None,
+                            Some(col_source.clone()),
+                        );
+                    }
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+        if !col.tracks.is_empty() {
+            let hdr_w = ui.available_width().max(220.0);
+            ui.allocate_ui_with_layout(vec2(hdr_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(10.0);
+                ui.allocate_ui_with_layout(vec2(28.0, 20.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                    ui.label(RichText::new("#").size(11.5).strong().color(tokens.on_surface_variant));
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("TITLE").size(11.5).strong().color(tokens.on_surface_variant));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(184.0 + if self.local_playlist_id.is_some() { 34.0 } else { 0.0 });
+                    ui.label(RichText::new("TIME").size(11.5).strong().color(tokens.on_surface_variant));
+                });
+            });
+            m3_setting_divider(ui, &tokens);
+            for (i, t) in col.tracks.iter().enumerate() {
+                self.render_track_row_numbered(
+                    ui,
+                    t,
+                    &col.tracks,
+                    i,
+                    self.local_playlist_id,
+                    &col_source,
+                );
+            }
         }
 
         for sec in &col.sections {
@@ -2979,10 +3562,23 @@ impl MoribleApp {
         // 1. Appearance & Efficiency
         let mut pure_black = self.settings.get("theme_mode").is_some_and(|v| v == "pure_black");
         let mut dyn_col = self.bool_setting("dynamic_color", true);
-        let mut low_ram = self.bool_setting("low_ram_mode", false);
+        let mut low_ram = self.bool_setting("low_ram_mode", true);
         let mut show_ed = self.bool_setting("show_editorial_playlists", false);
 
         card(ui, "Appearance & Efficiency", &mut |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Live RAM Working Set: {:.1} MB  •  {}",
+                        self.live_ram_mb,
+                        if low_ram { "Low-RAM Engine Active" } else { "Studio Engine Ready" }
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(if low_ram { tokens.ok } else { tokens.primary }),
+                );
+            });
+            ui.add_space(6.0);
             if setting_toggle(
                 ui,
                 "Pure Black AMOLED Surface",
@@ -3005,12 +3601,17 @@ impl MoribleApp {
             m3_setting_divider(ui, &tokens);
             if setting_toggle(
                 ui,
-                "Low-RAM Mode",
-                "Limit cached cover textures in memory (120 vs 240 covers)",
+                "Low-RAM Mode (Native Default)",
+                "Caps cover cache (48 vs 240), downscales art (96px/320px), static 1-FPS progress bar, trims RAM on minimize",
                 &mut low_ram,
             ) {
                 self.save_setting("low_ram_mode", if low_ram { "true" } else { "false" });
-                self.tex_cache.set_limit(if low_ram { 120 } else { 240 });
+                self.tex_cache.set_limit(if low_ram { 48 } else { 240 });
+                self.apply_customization(ctx, true);
+                if low_ram {
+                    crate::mem::trim_working_set();
+                }
+                self.live_ram_mb = crate::mem::current_working_set_mb();
             }
             m3_setting_divider(ui, &tokens);
             if setting_toggle(
@@ -3021,6 +3622,251 @@ impl MoribleApp {
             ) {
                 self.save_setting("show_editorial_playlists", if show_ed { "true" } else { "false" });
                 self.refresh_home();
+            }
+        });
+
+        // 1b. Customization Studio (locked 0-byte when Low-RAM Mode is ON)
+        card(ui, "Customization Studio", &mut |ui| {
+            if low_ram {
+                Frame::NONE
+                    .fill(tokens.surface_container_high)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Locked while Low-RAM Mode is ON (0 bytes allocated for custom fonts/wallpapers).")
+                                .size(13.0)
+                                .color(tokens.on_surface_variant),
+                        );
+                        ui.add_space(8.0);
+                        if m3_button(ui, "Unlock Studio (Disable Low-RAM)", true, &tokens).clicked() {
+                            self.save_setting("low_ram_mode", "false");
+                            self.tex_cache.set_limit(240);
+                            self.apply_customization(ctx, true);
+                            self.notify("Customization Studio unlocked");
+                        }
+                    });
+                return;
+            }
+
+            let cur_font = self
+                .settings
+                .get("font_family")
+                .cloned()
+                .unwrap_or_else(|| "Segoe UI".into());
+            ui.label(RichText::new("Font Family").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for fam in ["Segoe UI", "Arial", "Calibri", "Consolas", "Georgia", "Custom"] {
+                    if m3_chip(ui, fam, cur_font == fam, &tokens).clicked() {
+                        self.save_setting("font_family", fam);
+                        self.apply_customization(ctx, true);
+                    }
+                }
+            });
+            if cur_font == "Custom" {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    Frame::NONE
+                        .fill(tokens.surface_container_high)
+                        .stroke(Stroke::new(1.0_f32, tokens.outline_variant))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.custom_font_input)
+                                    .frame(false)
+                                    .hint_text("C:\\Windows\\Fonts\\yourfont.ttf")
+                                    .desired_width(320.0),
+                            );
+                        });
+                    if m3_button(ui, "Apply Font", true, &tokens).clicked() {
+                        let p = self.custom_font_input.trim().to_string();
+                        self.save_setting("custom_font_path", &p);
+                        self.apply_customization(ctx, true);
+                    }
+                });
+            }
+            m3_setting_divider(ui, &tokens);
+
+            let cur_scale = self
+                .settings
+                .get("font_scale")
+                .cloned()
+                .unwrap_or_else(|| "1.0".into());
+            ui.label(RichText::new("Font Size").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (val, lbl) in [
+                    ("0.9", "Compact (90%)"),
+                    ("1.0", "Default (100%)"),
+                    ("1.1", "Large (110%)"),
+                    ("1.2", "XL (120%)"),
+                ] {
+                    if m3_chip(ui, lbl, cur_scale == val, &tokens).clicked() {
+                        self.save_setting("font_scale", val);
+                        self.rebuild_theme(ctx);
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
+            let cur_density = self
+                .settings
+                .get("ui_density")
+                .cloned()
+                .unwrap_or_else(|| "comfortable".into());
+            ui.label(RichText::new("UI Density").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (val, lbl) in [
+                    ("compact", "Compact"),
+                    ("comfortable", "Comfortable"),
+                    ("spacious", "Spacious"),
+                ] {
+                    if m3_chip(ui, lbl, cur_density == val, &tokens).clicked() {
+                        self.save_setting("ui_density", val);
+                        self.rebuild_theme(ctx);
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
+            let cur_bg = self
+                .settings
+                .get("bg_style")
+                .cloned()
+                .unwrap_or_else(|| "solid".into());
+            ui.label(RichText::new("Background Style").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (val, lbl) in [
+                    ("solid", "Solid Dark"),
+                    ("pure_black", "Pure Black OLED"),
+                    ("dynamic", "Dynamic Ambient"),
+                    ("wallpaper", "Custom Wallpaper"),
+                ] {
+                    if m3_chip(ui, lbl, cur_bg == val, &tokens).clicked() {
+                        self.save_setting("bg_style", val);
+                        self.apply_customization(ctx, false);
+                    }
+                }
+            });
+            if cur_bg == "wallpaper" {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    Frame::NONE
+                        .fill(tokens.surface_container_high)
+                        .stroke(Stroke::new(1.0_f32, tokens.outline_variant))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.wallpaper_path_input)
+                                    .frame(false)
+                                    .hint_text("Path to .jpg / .png wallpaper")
+                                    .desired_width(320.0),
+                            );
+                        });
+                    if m3_button(ui, "Load", true, &tokens).clicked() {
+                        let p = self.wallpaper_path_input.trim().to_string();
+                        self.save_setting("wallpaper_path", &p);
+                        self.apply_customization(ctx, false);
+                    }
+                });
+                let mut dim = self
+                    .settings
+                    .get("wallpaper_dim")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.75)
+                    .clamp(0.50, 0.92);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Wallpaper Dimming: {:.0}%", dim * 100.0)).size(12.5));
+                    if ui.add(egui::Slider::new(&mut dim, 0.50..=0.92).show_value(false)).changed() {
+                        self.save_setting("wallpaper_dim", &format!("{:.2}", dim));
+                    }
+                });
+            }
+            m3_setting_divider(ui, &tokens);
+
+            let cur_accent = self
+                .settings
+                .get("accent_preset")
+                .cloned()
+                .unwrap_or_else(|| "dynamic".into());
+            ui.label(RichText::new("Accent Color Preset").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (id, lbl, _) in ACCENT_PRESETS {
+                    if m3_chip(ui, lbl, cur_accent == *id, &tokens).clicked() {
+                        self.save_setting("accent_preset", id);
+                        self.rebuild_theme(ctx);
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
+            let cur_bar = self
+                .settings
+                .get("bar_style")
+                .cloned()
+                .unwrap_or_else(|| "wavy".into());
+            ui.label(RichText::new("Progress Bar Track Style").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (val, lbl) in [
+                    ("wavy", "Wavy"),
+                    ("flat", "Flat"),
+                    ("pill", "Pill"),
+                    ("segmented", "Segmented"),
+                ] {
+                    if m3_chip(ui, lbl, cur_bar == val, &tokens).clicked() {
+                        self.save_setting("bar_style", val);
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
+            let cur_thumb = self
+                .settings
+                .get("thumb_style")
+                .cloned()
+                .unwrap_or_else(|| "dot".into());
+            ui.label(RichText::new("Seek Handle / Thumb Style").size(14.0).strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (val, lbl) in [
+                    ("dot", "Dot"),
+                    ("bar", "Bar"),
+                    ("pill", "Pill"),
+                    ("hidden", "Hidden (Hover)"),
+                ] {
+                    if m3_chip(ui, lbl, cur_thumb == val, &tokens).clicked() {
+                        self.save_setting("thumb_style", val);
+                    }
+                }
+            });
+            m3_setting_divider(ui, &tokens);
+
+            if m3_button(ui, "Reset Studio to Default", false, &tokens).clicked() {
+                for (k, v) in [
+                    ("font_family", "Segoe UI"),
+                    ("custom_font_path", ""),
+                    ("font_scale", "1.0"),
+                    ("ui_density", "comfortable"),
+                    ("bg_style", "solid"),
+                    ("wallpaper_path", ""),
+                    ("wallpaper_dim", "0.75"),
+                    ("accent_preset", "dynamic"),
+                    ("bar_style", "wavy"),
+                    ("thumb_style", "dot"),
+                ] {
+                    self.save_setting(k, v);
+                }
+                self.custom_font_input.clear();
+                self.wallpaper_path_input.clear();
+                self.apply_customization(ctx, true);
+                self.notify("Customization Studio reset to defaults");
             }
         });
 
@@ -3092,7 +3938,7 @@ impl MoribleApp {
             ui.label(RichText::new("Audio Streaming Quality").size(14.0).strong());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (q, lbl) in [("high", "High (AAC)"), ("low", "Data Saver")] {
+                for (q, lbl) in [("high", "High (Opus / AAC)"), ("low", "Data Saver")] {
                     if m3_chip(ui, lbl, quality == q, &tokens).clicked() {
                         self.save_setting("audio_quality", q);
                     }
@@ -3537,7 +4383,7 @@ impl MoribleApp {
                         } else {
                             let tex = cur_track
                                 .as_ref()
-                                .and_then(|t| self.request_thumb(&t.thumbnail, false))
+                                .and_then(|t| self.request_track_thumb(&t.video_id, &t.thumbnail, false))
                                 .cloned();
                             artwork_box(ui, art_sz, art_r, tex.as_ref(), &tokens)
                         };
@@ -3612,28 +4458,77 @@ impl MoribleApp {
                         ui.set_max_width(center_w);
                         ui.allocate_ui_with_layout(vec2(center_w, 38.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.set_height(38.0);
-                            ui.add_space(((center_w - 116.0) * 0.5).max(0.0));
+                            let gap = ui.spacing().item_spacing.x;
+                            let group_w = 30.0 * 4.0 + 38.0 + gap * 4.0;
+                            ui.add_space(((center_w - group_w) * 0.5).max(0.0));
+                            let sh_col = if self.shuffle { tokens.primary } else { tokens.on_surface_variant };
+                            let sh_tip = if self.shuffle { "Shuffle: On" } else { "Shuffle: Off" };
+                            if icon_button(ui, 30.0, IconKind::Shuffle, sh_col, tokens.surface_container_high, sh_tip).clicked() {
+                                self.toggle_shuffle();
+                            }
                             if icon_button(ui, 30.0, IconKind::Prev, tokens.on_surface, tokens.surface_container_high, "Previous Track").clicked() {
                                 self.play_prev();
                             }
-                            if fab_play_button(ui, 36.0, playing, &tokens).clicked() {
+                            if fab_play_button(ui, 38.0, playing, &tokens).clicked() {
                                 self.audio.toggle_pause();
                             }
                             if icon_button(ui, 30.0, IconKind::Next, tokens.on_surface, tokens.surface_container_high, "Next Track").clicked() {
                                 self.play_next();
                             }
+                            let rp_col = if self.repeat != RepeatMode::Off { tokens.primary } else { tokens.on_surface_variant };
+                            let rp_icon = if self.repeat == RepeatMode::One { IconKind::RepeatOne } else { IconKind::Repeat };
+                            let rp_tip = match self.repeat {
+                                RepeatMode::Off => "Repeat: Off",
+                                RepeatMode::All => "Repeat: All (Playlist)",
+                                RepeatMode::One => "Repeat: 1 Song",
+                            };
+                            if icon_button(ui, 30.0, rp_icon, rp_col, tokens.surface_container_high, rp_tip).clicked() {
+                                self.repeat = match self.repeat {
+                                    RepeatMode::Off => RepeatMode::All,
+                                    RepeatMode::All => RepeatMode::One,
+                                    RepeatMode::One => RepeatMode::Off,
+                                };
+                                self.sync_autoplay_queue_policy();
+                            }
                         });
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
+                            let display_pos = self
+                                .mini_scrub_preview
+                                .map(|r| r * dur_secs)
+                                .unwrap_or(pos_secs);
                             ui.allocate_ui_with_layout(vec2(36.0, 18.0), Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(fmt_secs(pos_secs as i64)).size(11.0).color(tokens.on_surface_variant));
+                                ui.label(RichText::new(fmt_secs(display_pos as i64)).size(11.0).color(tokens.on_surface_variant));
                             });
                             let ratio = if dur_secs > 0.0 { pos_secs / dur_secs } else { 0.0 };
                             let sw = (center_w - 92.0).max(80.0);
-                            if let Some(new_r) = wavy_slider(ui, sw, 18.0, ratio, dur_secs, playing, self.wave_phase, &tokens) {
-                                let target = Duration::from_secs_f32(new_r * dur_secs);
-                                let _ = self.audio.seek(target);
-                                self.video.seek(target);
+                            let low_ram = self.bool_setting("low_ram_mode", true);
+                            let bar_st = parse_bar_style(
+                                self.settings.get("bar_style").map(String::as_str).unwrap_or("wavy"),
+                                low_ram,
+                            );
+                            let thumb_st = parse_thumb_style(
+                                self.settings.get("thumb_style").map(String::as_str).unwrap_or("dot"),
+                                low_ram,
+                            );
+                            if let Some(new_r) = wavy_slider(
+                                ui,
+                                sw,
+                                18.0,
+                                ratio,
+                                dur_secs,
+                                playing,
+                                self.wave_phase,
+                                &mut self.mini_scrub_preview,
+                                bar_st,
+                                thumb_st,
+                                &tokens,
+                            ) {
+                                if dur_secs > 0.0 {
+                                    let target = Duration::from_secs_f32(new_r * dur_secs);
+                                    let _ = self.audio.seek(target);
+                                    self.video.seek(target);
+                                }
                             }
                             ui.allocate_ui_with_layout(vec2(36.0, 18.0), Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(fmt_secs(dur_secs as i64)).size(11.0).color(tokens.on_surface_variant));
@@ -3902,7 +4797,16 @@ impl MoribleApp {
 
                                     ui.add_space(10.0);
                                     let ratio = if dur_secs > 0.0 { pos_secs / dur_secs } else { 0.0 };
-                                    if let Some(new_r) = wavy_slider(
+                                    let low_ram = self.bool_setting("low_ram_mode", true);
+                                    let bar_st = parse_bar_style(
+                                        self.settings.get("bar_style").map(String::as_str).unwrap_or("wavy"),
+                                        low_ram,
+                                    );
+                                    let thumb_st = parse_thumb_style(
+                                        self.settings.get("thumb_style").map(String::as_str).unwrap_or("dot"),
+                                        low_ram,
+                                    );
+                                    let committed_ratio = wavy_slider(
                                         ui,
                                         content_w,
                                         24.0,
@@ -3910,17 +4814,27 @@ impl MoribleApp {
                                         dur_secs,
                                         playing,
                                         self.wave_phase,
+                                        &mut self.np_scrub_preview,
+                                        bar_st,
+                                        thumb_st,
                                         &tokens,
-                                    ) {
-                                        let target = Duration::from_secs_f32(new_r * dur_secs);
-                                        let _ = self.audio.seek(target);
-                                        self.video.seek(target);
+                                    );
+                                    if let Some(new_r) = committed_ratio {
+                                        if dur_secs > 0.0 {
+                                            let target = Duration::from_secs_f32(new_r * dur_secs);
+                                            let _ = self.audio.seek(target);
+                                            self.video.seek(target);
+                                        }
                                     }
+                                    let display_pos = committed_ratio
+                                        .or(self.np_scrub_preview)
+                                        .map(|r| r * dur_secs)
+                                        .unwrap_or(pos_secs);
                                     ui.add_space(2.0);
                                     ui.allocate_ui(vec2(content_w, 18.0), |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(fmt_secs(pos_secs as i64))
+                                                RichText::new(fmt_secs(display_pos as i64))
                                                     .size(12.0)
                                                     .color(tokens.on_surface_variant),
                                             );
@@ -4068,7 +4982,7 @@ impl MoribleApp {
                                                             );
                                                             ui.add_space(4.0);
                                                         }
-                                                        self.render_track_row_ex(ui, item, &q, i, None, true, None);
+                                                        self.render_track_row_ex(ui, item, &q, i, None, true, None, None);
                                                     }
 
                                                     if !self.bool_setting("autoplay_enabled", true) || self.repeat == RepeatMode::All {
@@ -4340,12 +5254,7 @@ impl MoribleApp {
                             self.action_track = None;
                         }
                         if m3_menu_item(ui, IconKind::Close, "Delete Offline File", true, &tokens).clicked() {
-                            if let Ok(Some(path)) = self.db.delete_download(&track.video_id) {
-                                let sidecar = PathBuf::from(&path).with_extension("m4a");
-                                let _ = std::fs::remove_file(path);
-                                let _ = std::fs::remove_file(sidecar);
-                            }
-                            self.refresh_local_lists();
+                            self.remove_offline_download(&track.video_id);
                             self.action_track = None;
                         }
                     }
@@ -4451,6 +5360,7 @@ impl eframe::App for MoribleApp {
         if !self.audio_probe_inflight && self.last_audio_poll.elapsed() >= Duration::from_secs(3) {
             self.last_audio_poll = Instant::now();
             self.audio_probe_inflight = true;
+            self.live_ram_mb = crate::mem::current_working_set_mb();
             let pref = self.audio.preferred_device_name();
             let tx = self.tx.clone();
             self.rt.spawn_blocking(move || {
@@ -4463,6 +5373,14 @@ impl eframe::App for MoribleApp {
             self.save_setting("volume", &format!("{:.2}", self.volume));
         }
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized && !self.was_minimized {
+            self.tex_cache.clear_all();
+            self.video_tex = None;
+            crate::mem::trim_working_set();
+            self.live_ram_mb = crate::mem::current_working_set_mb();
+        }
+        self.was_minimized = minimized;
+        let low_ram = self.bool_setting("low_ram_mode", true);
         let min_video_iv = if self.np_open { 40 } else { 100 };
         self.video.sync_playback(
             self.audio.position().as_millis() as i64,
@@ -4486,7 +5404,24 @@ impl eframe::App for MoribleApp {
         self.handle_shortcuts(ctx);
 
         if self.audio.is_finished() && !self.media_loading {
+            self.flush_listen_outcome(true);
             self.play_next_inner(true);
+        } else if !self.active_listen_recorded && !self.media_loading {
+            let pos_s = self.audio.position().as_secs_f32();
+            let dur_s = self
+                .audio
+                .duration()
+                .map(|d| d.as_secs_f32())
+                .filter(|&s| s > 0.0)
+                .unwrap_or_else(|| {
+                    self.active_listen_track
+                        .as_ref()
+                        .map(|t| t.duration_secs.max(0) as f32)
+                        .unwrap_or(0.0)
+                });
+            if classify_listen_outcome(pos_s, dur_s) == ListenOutcome::Completed {
+                self.flush_listen_outcome(false);
+            }
         }
         if let Some(until) = self.sleep_until {
             if Instant::now() >= until {
@@ -4498,7 +5433,7 @@ impl eframe::App for MoribleApp {
         }
 
         let playing = self.audio.is_playing();
-        if playing {
+        if playing && !low_ram {
             self.wave_phase -= 0.14;
         }
         let any_dl_active = self
@@ -4520,8 +5455,14 @@ impl eframe::App for MoribleApp {
             ctx.request_repaint_after(Duration::from_millis(40));
         } else if self.video_mode && playing {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if (playing && self.np_open) || self.media_loading || any_dl_active || self.update_downloading {
+        } else if (playing && self.np_open && !low_ram)
+            || self.media_loading
+            || any_dl_active
+            || self.update_downloading
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if playing && low_ram {
+            ctx.request_repaint_after(Duration::from_secs(1));
         } else if playing || any_async {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else {
@@ -4550,7 +5491,8 @@ impl eframe::App for MoribleApp {
                         ui.label(RichText::new("Morible").size(17.5).strong().color(tokens.primary));
                         ui.add_space(12.0);
 
-                        let pill_w = (ui.available_width() - 36.0).clamp(260.0, 520.0);
+                        let offline_reserve = if self.is_offline { 96.0 } else { 0.0 };
+                        let pill_w = (ui.available_width() - 36.0 - offline_reserve).clamp(240.0, 520.0);
                         let search_active = self.focus_search_next || self.show_suggestions;
                         let pill_stroke = if search_active {
                             Stroke::new(1.5_f32, tokens.primary)
@@ -4811,6 +5753,23 @@ impl eframe::App for MoribleApp {
                             self.show_suggestions = false;
                             self.selected_suggestion = None;
                         }
+                        if self.is_offline {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Frame::NONE
+                                    .fill(tokens.surface_container_high)
+                                    .stroke(Stroke::new(1.0_f32, tokens.warning))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(10, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("● Offline")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(tokens.warning),
+                                        );
+                                    });
+                            });
+                        }
                     });
                 });
 
@@ -5014,9 +5973,65 @@ impl eframe::App for MoribleApp {
                         });
                 });
 
+            let custom_bg = !low_ram
+                && matches!(
+                    self.settings.get("bg_style").map(String::as_str),
+                    Some("wallpaper" | "dynamic")
+                );
             egui::CentralPanel::default()
-                .frame(Frame::NONE.fill(tokens.surface).inner_margin(Margin::symmetric(22, 16)))
+                .frame(
+                    Frame::NONE
+                        .fill(if custom_bg { Color32::TRANSPARENT } else { tokens.surface })
+                        .inner_margin(Margin::symmetric(22, 16)),
+                )
                 .show(ctx, |ui| {
+                    if !low_ram {
+                        match self.settings.get("bg_style").map(String::as_str) {
+                            Some("wallpaper") => {
+                                let rect = ui.max_rect();
+                                ui.painter().rect_filled(rect, 0.0, tokens.surface);
+                                if let Some(ref wtex) = self.wallpaper_tex {
+                                    egui::Image::from_texture(wtex)
+                                        .fit_to_exact_size(rect.size())
+                                        .paint_at(ui, rect);
+                                    let dim = self
+                                        .settings
+                                        .get("wallpaper_dim")
+                                        .and_then(|s| s.parse::<f32>().ok())
+                                        .unwrap_or(0.75)
+                                        .clamp(0.50, 0.92);
+                                    let alpha = (dim * 255.0).round() as u8;
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(
+                                            tokens.surface.r(),
+                                            tokens.surface.g(),
+                                            tokens.surface.b(),
+                                            alpha,
+                                        ),
+                                    );
+                                }
+                            }
+                            Some("dynamic") => {
+                                let rect = ui.max_rect();
+                                let mut mesh = Mesh::default();
+                                let top = Color32::from_rgb(
+                                    ((tokens.surface.r() as u16 * 2 + tokens.primary_container.r() as u16) / 3) as u8,
+                                    ((tokens.surface.g() as u16 * 2 + tokens.primary_container.g() as u16) / 3) as u8,
+                                    ((tokens.surface.b() as u16 * 2 + tokens.primary_container.b() as u16) / 3) as u8,
+                                );
+                                mesh.colored_vertex(rect.left_top(), top);
+                                mesh.colored_vertex(rect.right_top(), top);
+                                mesh.colored_vertex(rect.right_bottom(), tokens.surface);
+                                mesh.colored_vertex(rect.left_bottom(), tokens.surface);
+                                mesh.add_triangle(0, 1, 2);
+                                mesh.add_triangle(0, 2, 3);
+                                ui.painter().add(egui::Shape::mesh(mesh));
+                            }
+                            _ => {}
+                        }
+                    }
                     if !self.update_banner_dismissed {
                         if let Some(info) = self.available_update.clone() {
                             Frame::NONE
@@ -5162,23 +6177,33 @@ fn size_thumb_url(raw: &str, large: bool) -> String {
 async fn fetch_image_rgba(
     http: &reqwest::Client,
     url: &str,
+    local_cover: Option<PathBuf>,
     extract_seed: bool,
+    low_ram: bool,
 ) -> Result<([usize; 2], Vec<u8>, Option<[u8; 3]>), String> {
-    let resp = http
-        .get(url)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-    let img = if extract_seed {
-        img.thumbnail(480, 480)
+    let bytes = if let Some(path) = local_cover.filter(|p| p.is_file()) {
+        tokio::fs::read(&path).await.map_err(|e| e.to_string())?
     } else {
-        img.thumbnail(160, 160)
+        if url.trim().is_empty() {
+            return Err("empty cover URL".to_string());
+        }
+        let resp = http
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.bytes().await.map_err(|e| e.to_string())?.to_vec()
+    };
+    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+    let (lg, sm) = if low_ram { (320, 96) } else { (480, 160) };
+    let img = if extract_seed {
+        img.thumbnail(lg, lg)
+    } else {
+        img.thumbnail(sm, sm)
     };
     let seed = if extract_seed {
         Some(extract_seed_from_image(&img))
@@ -5190,12 +6215,69 @@ async fn fetch_image_rgba(
     Ok((size, rgba.into_raw(), seed))
 }
 
+fn parse_bar_style(s: &str, low_ram: bool) -> ProgressBarStyle {
+    if low_ram {
+        return ProgressBarStyle::Flat;
+    }
+    match s.trim().to_ascii_lowercase().as_str() {
+        "flat" => ProgressBarStyle::Flat,
+        "pill" => ProgressBarStyle::Pill,
+        "segmented" => ProgressBarStyle::Segmented,
+        _ => ProgressBarStyle::Wavy,
+    }
+}
+
+fn parse_thumb_style(s: &str, low_ram: bool) -> ThumbStyle {
+    if low_ram {
+        return ThumbStyle::Dot;
+    }
+    match s.trim().to_ascii_lowercase().as_str() {
+        "bar" => ThumbStyle::Bar,
+        "pill" => ThumbStyle::Pill,
+        "hidden" => ThumbStyle::Hidden,
+        _ => ThumbStyle::Dot,
+    }
+}
+
+fn font_path_for_choice(choice: &str, custom_path: &str) -> Option<String> {
+    match choice {
+        "Arial" => Some("C:\\Windows\\Fonts\\arial.ttf".to_string()),
+        "Calibri" => Some("C:\\Windows\\Fonts\\calibri.ttf".to_string()),
+        "Consolas" => Some("C:\\Windows\\Fonts\\consola.ttf".to_string()),
+        "Georgia" => Some("C:\\Windows\\Fonts\\georgia.ttf".to_string()),
+        "Custom" => {
+            let trimmed = custom_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn load_windows_fonts(ctx: &egui::Context) {
+    load_windows_fonts_custom(ctx, None);
+}
+
+fn load_windows_fonts_custom(ctx: &egui::Context, custom_font_path: Option<&str>) {
     let mut fonts = FontDefinitions::default();
+    if let Some(p) = custom_font_path.filter(|s| !s.trim().is_empty()) {
+        if let Ok(custom_bytes) = std::fs::read(p) {
+            fonts
+                .font_data
+                .insert("studio_custom".into(), Arc::new(FontData::from_owned(custom_bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "studio_custom".into());
+            }
+        }
+    }
     if let Ok(reg) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
         fonts.font_data.insert("segoe_ui".into(), Arc::new(FontData::from_owned(reg)));
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-            fam.insert(0, "segoe_ui".into());
+            let insert_idx = usize::from(fonts.font_data.contains_key("studio_custom"));
+            fam.insert(insert_idx.min(fam.len()), "segoe_ui".into());
         }
     }
     if let Ok(icons) = std::fs::read("C:\\Windows\\Fonts\\SegoeIcons.ttf") {
@@ -5208,10 +6290,20 @@ fn load_windows_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn apply_egui_visuals(ctx: &egui::Context, tokens: &ThemeTokens) {
+fn apply_egui_visuals(
+    ctx: &egui::Context,
+    tokens: &ThemeTokens,
+    font_scale: f32,
+    density: &str,
+) {
+    let (item_sp, btn_pad) = match density {
+        "compact" => (vec2(8.0, 5.0), vec2(12.0, 6.0)),
+        "spacious" => (vec2(14.0, 12.0), vec2(20.0, 11.0)),
+        _ => (vec2(10.0, 8.0), vec2(16.0, 9.0)),
+    };
     ctx.style_mut(|s| {
-        s.spacing.item_spacing = vec2(10.0, 8.0);
-        s.spacing.button_padding = vec2(16.0, 9.0);
+        s.spacing.item_spacing = item_sp;
+        s.spacing.button_padding = btn_pad;
         s.spacing.interact_size = vec2(40.0, 22.0);
         s.spacing.window_margin = Margin::same(20);
         s.spacing.scroll = egui::style::ScrollStyle {
@@ -5223,11 +6315,11 @@ fn apply_egui_visuals(ctx: &egui::Context, tokens: &ThemeTokens) {
             ..egui::style::ScrollStyle::solid()
         };
 
-        s.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
-        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-        s.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
-        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-        s.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
+        s.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0 * font_scale));
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0 * font_scale));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(13.5 * font_scale));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0 * font_scale));
+        s.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0 * font_scale));
 
         let mut v = egui::Visuals::dark();
         v.window_fill = tokens.surface_container_high;
@@ -5374,14 +6466,52 @@ fn unshuffle_main_queue(
         .or_else(|| cur_idx.map(|i| i.min(queue.len().saturating_sub(1))))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenOutcome {
+    Completed,
+    Skipped,
+    Neutral,
+}
+
+fn classify_listen_outcome(listened_secs: f32, duration_secs: f32) -> ListenOutcome {
+    if duration_secs >= 30.0 && listened_secs >= 30.0 && listened_secs >= duration_secs * 0.80 {
+        ListenOutcome::Completed
+    } else if duration_secs >= 30.0
+        && listened_secs >= 1.0
+        && listened_secs < 25.0
+        && listened_secs < duration_secs * 0.20
+    {
+        ListenOutcome::Skipped
+    } else {
+        ListenOutcome::Neutral
+    }
+}
+
+fn maybe_heal_track_artist(current_artist: &mut String, resolved_author: Option<&str>) -> bool {
+    if !crate::innertube::is_placeholder_artist(current_artist) {
+        return false;
+    }
+    let Some(candidate) = resolved_author.map(str::trim) else {
+        return false;
+    };
+    if candidate.is_empty() || crate::innertube::is_placeholder_artist(candidate) {
+        return false;
+    }
+    *current_artist = candidate.to_string();
+    true
+}
+
 fn build_bug_report_diagnostics(
     version: &str,
     video_mode: &str,
     video_quality: &str,
     audio_quality: &str,
     low_ram: bool,
+    ram_mb: f64,
     region: &str,
     output_device: &str,
+    audio_format: &str,
+    seek_calls: u64,
     last_error: Option<&str>,
 ) -> String {
     let err_line = last_error
@@ -5389,7 +6519,7 @@ fn build_bug_report_diagnostics(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "none".to_string());
     format!(
-        "App: Morible Desktop v{}\nOS: {} ({})\nRegion: {}\nVideo Mode: {} | Video Quality: {} | Audio Quality: {} | Low RAM: {}\nAudio Output: {}\nLast Error: {}",
+        "App: Morible Desktop v{}\nOS: {} ({})\nRegion: {}\nVideo Mode: {} | Video Quality: {} | Audio Quality: {} | Low RAM: {} ({:.1} MB)\nAudio Output: {}\nAudio Format: {}\nSeek Calls: {}\nLast Error: {}",
         version,
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -5398,7 +6528,10 @@ fn build_bug_report_diagnostics(
         video_quality,
         audio_quality,
         low_ram,
+        ram_mb,
         truncate_str(output_device.trim(), 80),
+        truncate_str(audio_format.trim(), 120),
+        seek_calls,
         err_line
     )
 }
@@ -5466,18 +6599,70 @@ mod tests {
             "auto",
             "480",
             "high",
-            false,
+            true,
+            42.5,
             "ID",
             "Headphones",
+            "Opus itag=251 158kbps (ANDROID_VR_1_65_10) | Decoded: Opus 48.0kHz 2ch",
+            3,
             Some("Playback failed: 403"),
         );
         assert!(diag.contains("Morible Desktop v1.3"));
         assert!(diag.contains("Region: ID"));
+        assert!(diag.contains("Audio Format:"));
+        assert!(diag.contains("Seek Calls: 3"));
         assert!(!diag.to_ascii_lowercase().contains("cookie"));
         let url = build_github_bug_report_url(&diag);
         assert!(url.starts_with("https://github.com/Moonligh-arch/Morible/issues/new?"));
         assert!(url.contains("labels=bug"));
         assert!(url.contains("Morible+Desktop+v1.3"));
+    }
+
+    #[test]
+    fn bounded_auto_heal_only_replaces_placeholder_artists() {
+        for placeholder in ["", "-", "Song", "VIDEO", "41M views", "1,2 rb penayangan"] {
+            let mut artist = placeholder.to_string();
+            assert!(maybe_heal_track_artist(&mut artist, Some("  Rony Parulian ")));
+            assert_eq!(artist, "Rony Parulian");
+        }
+
+        let mut real_artist = "Dendi Nata".to_string();
+        assert!(!maybe_heal_track_artist(&mut real_artist, Some("Other Name")));
+        assert_eq!(real_artist, "Dendi Nata");
+
+        let mut song_artist = "Song".to_string();
+        assert!(!maybe_heal_track_artist(&mut song_artist, Some("Video")));
+        assert_eq!(song_artist, "Song");
+    }
+
+    #[test]
+    fn listen_outcome_classifies_completion_skip_and_neutral() {
+        assert_eq!(classify_listen_outcome(165.0, 200.0), ListenOutcome::Completed);
+        assert_eq!(classify_listen_outcome(10.0, 200.0), ListenOutcome::Skipped);
+        assert_eq!(classify_listen_outcome(60.0, 200.0), ListenOutcome::Neutral);
+        assert_eq!(classify_listen_outcome(10.0, 20.0), ListenOutcome::Neutral);
+    }
+
+    #[test]
+    fn low_ram_locks_slider_and_thumb_styles_to_static_defaults() {
+        assert_eq!(parse_bar_style("wavy", true), ProgressBarStyle::Flat);
+        assert_eq!(parse_bar_style("segmented", true), ProgressBarStyle::Flat);
+        assert_eq!(parse_thumb_style("pill", true), ThumbStyle::Dot);
+        assert_eq!(parse_thumb_style("hidden", true), ThumbStyle::Dot);
+
+        assert_eq!(parse_bar_style("segmented", false), ProgressBarStyle::Segmented);
+        assert_eq!(parse_bar_style("pill", false), ProgressBarStyle::Pill);
+        assert_eq!(parse_thumb_style("bar", false), ThumbStyle::Bar);
+        assert_eq!(parse_thumb_style("hidden", false), ThumbStyle::Hidden);
+    }
+
+    #[test]
+    fn accent_preset_resolves_fixed_and_dynamic_seeds() {
+        let dyn_seed = [10, 20, 30];
+        assert_eq!(resolve_accent_seed("dynamic", dyn_seed, true), dyn_seed);
+        assert_eq!(resolve_accent_seed("dynamic", dyn_seed, false), DEFAULT_SEED_RGB);
+        assert_eq!(resolve_accent_seed("emerald", dyn_seed, true), [52, 211, 153]);
+        assert_eq!(resolve_accent_seed("sky", dyn_seed, false), [56, 189, 248]);
     }
 
     #[test]

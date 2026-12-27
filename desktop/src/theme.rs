@@ -3,6 +3,36 @@ use image::GenericImageView;
 
 pub const DEFAULT_SEED_RGB: [u8; 3] = [237, 85, 100]; // Morible coral-rose #ED5564
 
+pub const ACCENT_PRESETS: &[(&str, &str, Option<[u8; 3]>)] = &[
+    ("dynamic", "Dynamic (Album)", None),
+    ("coral", "Morible Coral", Some([237, 85, 100])),
+    ("emerald", "Emerald", Some([52, 211, 153])),
+    ("sky", "Ocean Sky", Some([56, 189, 248])),
+    ("amber", "Warm Amber", Some([245, 158, 11])),
+    ("violet", "Soft Violet", Some([167, 139, 250])),
+    ("rose", "Rose Pink", Some([251, 113, 133])),
+];
+
+pub fn resolve_accent_seed(preset: &str, dynamic_seed: [u8; 3], dynamic_enabled: bool) -> [u8; 3] {
+    for (id, _, rgb_opt) in ACCENT_PRESETS {
+        if *id == preset {
+            if let Some(rgb) = rgb_opt {
+                return *rgb;
+            }
+            return if dynamic_enabled {
+                dynamic_seed
+            } else {
+                DEFAULT_SEED_RGB
+            };
+        }
+    }
+    if dynamic_enabled {
+        dynamic_seed
+    } else {
+        DEFAULT_SEED_RGB
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemeTokens {
     pub primary: Color32,

@@ -47,6 +47,66 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+pub fn safe_video_id(video_id: &str) -> String {
+    let clean: String = video_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "track".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn covers_cache_dir() -> PathBuf {
+    let base = crate::db::app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("Morible-Desktop"));
+    let dir = base.join("covers");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn local_cover_path(video_id: &str) -> PathBuf {
+    covers_cache_dir().join(format!("{}.jpg", safe_video_id(video_id)))
+}
+
+pub async fn download_cover_if_missing(http: &reqwest::Client, video_id: &str, thumb_url: &str) {
+    let url = thumb_url.trim();
+    if url.is_empty() {
+        return;
+    }
+    let dest = local_cover_path(video_id);
+    if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|m| m.len() > 200) {
+        return;
+    }
+    let Ok(resp) = http.get(url).timeout(Duration::from_secs(10)).send().await else {
+        return;
+    };
+    if !resp.status().is_success() {
+        return;
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return;
+    };
+    if bytes.len() < 128 {
+        return;
+    }
+    let tmp = dest.with_extension("jpg.part");
+    if tokio::fs::write(&tmp, &bytes).await.is_ok() {
+        if dest.exists() {
+            let _ = tokio::fs::remove_file(&dest).await;
+        }
+        let _ = tokio::fs::rename(&tmp, &dest).await;
+    }
+}
+
+pub fn safe_delete_local_cover(db: &Db, video_id: &str) {
+    if !db.is_video_referenced_locally(video_id).unwrap_or(true) {
+        let _ = std::fs::remove_file(local_cover_path(video_id));
+    }
+}
+
 pub async fn download_media_to_disk(
     progress_map: &DownloadProgressMap,
     http: &reqwest::Client,
@@ -135,7 +195,6 @@ async fn download_inner(
     media_label: &str,
     quality: &str,
 ) -> Result<DownloadRecord, String> {
-    let ext = if is_video { "mp4" } else { "m4a" };
     let dir = db.get_download_dir()?;
     let safe_id: String = track
         .video_id
@@ -143,16 +202,17 @@ async fn download_inner(
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     let safe_title = sanitize_filename(&track.title);
-    let final_path = dir.join(format!("{} - {}.{}", safe_title, safe_id, ext));
-    let tmp_path = dir.join(format!("{} - {}.{}.part", safe_title, safe_id, ext));
 
-    let (size_bytes, mime_type) = if is_video {
+    let (final_path, size_bytes, mime_type) = if is_video {
+        let final_path = dir.join(format!("{} - {}.mp4", safe_title, safe_id));
+        let tmp_path = dir.join(format!("{} - {}.mp4.part", safe_title, safe_id));
         let (audio_s, video_opt) = resolver
             .resolve_video_with_fallback(yt, &track.video_id, &track.title, &track.artist, quality)
             .await?;
         if let Some(video_s) = video_opt {
-            let sidecar_path = final_path.with_extension("m4a");
-            let sidecar_tmp = final_path.with_extension("m4a.part");
+            let sidecar_ext = crate::stream::audio_ext_for_mime(&audio_s.mime_type);
+            let sidecar_path = final_path.with_extension(sidecar_ext);
+            let sidecar_tmp = final_path.with_extension(format!("{}.part", sidecar_ext));
             let total_est = video_s.content_length.unwrap_or(0) + audio_s.content_length.unwrap_or(0);
             let dl_v = Arc::new(AtomicU64::new(0));
             let dl_a = Arc::new(AtomicU64::new(0));
@@ -216,7 +276,7 @@ async fn download_inner(
             }
             let sz = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0)
                 + std::fs::metadata(&sidecar_path).map(|m| m.len() as i64).unwrap_or(0);
-            (sz, video_s.mime_type)
+            (final_path, sz, video_s.mime_type)
         } else {
             download_ranged_to_path(
                 http,
@@ -247,12 +307,15 @@ async fn download_inner(
             )
             .await?;
             let sz = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
-            (sz, audio_s.mime_type)
+            (final_path, sz, audio_s.mime_type)
         }
     } else {
         let resolved = resolver
             .resolve_with_fallback(yt, &track.video_id, &track.title, &track.artist, quality)
             .await?;
+        let aud_ext = crate::stream::audio_ext_for_mime(&resolved.mime_type);
+        let final_path = dir.join(format!("{} - {}.{}", safe_title, safe_id, aud_ext));
+        let tmp_path = dir.join(format!("{} - {}.{}.part", safe_title, safe_id, aud_ext));
         download_ranged_to_path(
             http,
             &resolved.url,
@@ -282,7 +345,7 @@ async fn download_inner(
         )
         .await?;
         let sz = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or(0);
-        (sz, resolved.mime_type)
+        (final_path, sz, resolved.mime_type)
     };
 
     let downloaded_at = SystemTime::now()
@@ -305,6 +368,7 @@ async fn download_inner(
     };
 
     db.upsert_download(&record)?;
+    download_cover_if_missing(http, &track.video_id, &track.thumbnail).await;
     Ok(record)
 }
 

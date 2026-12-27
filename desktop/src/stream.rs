@@ -27,6 +27,63 @@ pub struct ResolvedStream {
     #[serde(default)]
     pub has_video: bool,
     pub resolved_video_id: String,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+pub fn audio_ext_for_mime(mime: &str) -> &'static str {
+    let low = mime.to_ascii_lowercase();
+    if low.contains("webm") {
+        "webm"
+    } else if low.contains("mpeg") {
+        "mp3"
+    } else if low.contains("flac") {
+        "flac"
+    } else {
+        "m4a"
+    }
+}
+
+pub fn codec_tag_from_mime(mime: &str, itag: i64) -> &'static str {
+    let low = mime.to_ascii_lowercase();
+    if low.contains("opus") || matches!(itag, 774 | 251 | 250 | 249) || low.contains("webm") {
+        "Opus"
+    } else if low.contains("mp4a")
+        || low.starts_with("audio/mp4")
+        || matches!(itag, 141 | 140 | 139)
+    {
+        "AAC"
+    } else if low.contains("mpeg") {
+        "MP3"
+    } else if low.starts_with("video/mp4") {
+        "MP4-Muxed"
+    } else {
+        "Audio"
+    }
+}
+
+impl ResolvedStream {
+    pub fn format_summary(&self) -> String {
+        format!(
+            "{} itag={} {}kbps ({})",
+            codec_tag_from_mime(&self.mime_type, self.itag),
+            self.itag,
+            self.bitrate / 1000,
+            self.client_key
+        )
+    }
+}
+
+pub fn clean_stream_author(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some(stripped) = s.strip_suffix(" - Topic") {
+        s = stripped.trim();
+    }
+    if s.is_empty() || crate::innertube::is_placeholder_artist(s) {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 pub struct StreamResolver {
@@ -426,7 +483,7 @@ impl StreamResolver {
                 .ok_or_else(|| "no direct MP4 video format URL".to_string())?
         } else {
             pick_best_audio_format(&payload, quality)
-                .ok_or_else(|| "no direct AAC/MP4 audio format URL".to_string())?
+                .ok_or_else(|| "no direct Opus/AAC/MP4 audio format URL".to_string())?
         };
 
         let probe_status = self
@@ -447,7 +504,7 @@ impl StreamResolver {
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
         let expires_at_ms = resolve_expiry_ms(&format.url, api_expire);
 
-        Ok(ResolvedStream {
+        let resolved = ResolvedStream {
             url: format.url,
             mime_type: format.mime_type,
             bitrate: format.bitrate,
@@ -459,7 +516,16 @@ impl StreamResolver {
             has_audio: format.has_audio,
             has_video,
             resolved_video_id: video_id.to_string(),
-        })
+            author: clean_stream_author(author),
+        };
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[Morible][stream] {} -> {} [{}]",
+            video_id,
+            resolved.format_summary(),
+            resolved.mime_type
+        );
+        Ok(resolved)
     }
 
     async fn probe_stream(
@@ -509,27 +575,38 @@ fn pick_best_audio_format(payload: &Value, quality: &str) -> Option<SelectedForm
         .cloned()
         .unwrap_or_default();
 
-    let mut candidates: Vec<SelectedFormat> = adaptive
-        .into_iter()
-        .chain(regular)
-        .filter_map(|item| {
-            let mime = item.get("mimeType")?.as_str()?;
-            // Pure-Rust symphonia decodes audio/mp4 (AAC in ISO-MP4) and audio/mpeg natively;
-            // also allow audio/mp4 muxed fallback if needed.
-            if !mime.starts_with("audio/mp4") && !mime.starts_with("audio/mpeg") {
-                return None;
-            }
-            let url = item.get("url")?.as_str()?.trim();
-            if url.is_empty() {
-                return None;
-            }
-            let bitrate = item.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
-            let itag = item.get("itag").and_then(Value::as_i64).unwrap_or(0);
-            let content_length = item
-                .get("contentLength")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
-            let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").trim().to_string();
-            Some(SelectedFormat {
+    let mut opus_candidates: Vec<SelectedFormat> = Vec::new();
+    let mut aac_candidates: Vec<SelectedFormat> = Vec::new();
+
+    for item in adaptive.into_iter().chain(regular) {
+        let Some(mime) = item.get("mimeType").and_then(Value::as_str) else {
+            continue;
+        };
+        let mime_low = mime.to_ascii_lowercase();
+        let Some(url) = item.get("url").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if url.is_empty() {
+            continue;
+        }
+        let bitrate = item.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
+        let itag = item.get("itag").and_then(Value::as_i64).unwrap_or(0);
+        let content_length = item
+            .get("contentLength")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+        let clean_mime = mime
+            .split(';')
+            .next()
+            .unwrap_or("audio/mp4")
+            .trim()
+            .to_string();
+
+        let is_opus_itag = matches!(itag, 774 | 251 | 250 | 249);
+        if mime_low.starts_with("audio/webm")
+            && (mime_low.contains("opus") || is_opus_itag)
+            && !mime_low.contains("vorbis")
+        {
+            opus_candidates.push(SelectedFormat {
                 url: url.to_string(),
                 mime_type: clean_mime,
                 bitrate,
@@ -538,21 +615,45 @@ fn pick_best_audio_format(payload: &Value, quality: &str) -> Option<SelectedForm
                 height: 0,
                 has_audio: true,
                 is_avc1: false,
-            })
-        })
-        .collect();
-
-    if candidates.is_empty() {
-        return pick_best_video_format(payload, 480);
+            });
+        } else if mime_low.starts_with("audio/mp4") || mime_low.starts_with("audio/mpeg") {
+            aac_candidates.push(SelectedFormat {
+                url: url.to_string(),
+                mime_type: clean_mime,
+                bitrate,
+                itag,
+                content_length,
+                height: 0,
+                has_audio: true,
+                is_avc1: false,
+            });
+        }
     }
 
-    if quality == "low" {
-        candidates.sort_by_key(|c| (c.bitrate < 40_000, c.bitrate));
-    } else {
-        candidates.sort_by(|a, b| b.bitrate.cmp(&a.bitrate));
+    if quality.eq_ignore_ascii_case("low") {
+        let mut all: Vec<(bool, SelectedFormat)> = opus_candidates
+            .into_iter()
+            .map(|c| (true, c))
+            .chain(aac_candidates.into_iter().map(|c| (false, c)))
+            .collect();
+        if all.is_empty() {
+            return pick_best_video_format(payload, 480);
+        }
+        all.sort_by_key(|(is_opus, c)| (c.bitrate < 40_000, c.bitrate, !*is_opus));
+        return all.into_iter().next().map(|(_, c)| c);
     }
 
-    candidates.into_iter().next()
+    if !opus_candidates.is_empty() {
+        opus_candidates.sort_by(|a, b| b.bitrate.cmp(&a.bitrate));
+        return opus_candidates.into_iter().next();
+    }
+
+    if !aac_candidates.is_empty() {
+        aac_candidates.sort_by(|a, b| b.bitrate.cmp(&a.bitrate));
+        return aac_candidates.into_iter().next();
+    }
+
+    pick_best_video_format(payload, 480)
 }
 
 pub fn parse_video_max_height(video_quality: &str, low_ram: bool) -> u64 {
@@ -721,6 +822,71 @@ mod tests {
         assert_eq!(parse_video_max_height("auto", false), 480);
         assert_eq!(parse_video_max_height("auto", true), 360);
         assert_eq!(parse_video_max_height("144", false), 144);
+    }
+
+    #[test]
+    fn pick_best_audio_prefers_opus_then_falls_back_to_aac_then_muxed() {
+        let with_opus = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/aac", "bitrate": 129000, "itag": 140},
+                    {"mimeType": "audio/webm; codecs=\"opus\"", "url": "https://x/opus50", "bitrate": 52000, "itag": 249},
+                    {"mimeType": "audio/webm; codecs=\"opus\"", "url": "https://x/opus160", "bitrate": 158000, "itag": 251}
+                ]
+            }
+        });
+        let picked = pick_best_audio_format(&with_opus, "high").expect("pick opus");
+        assert_eq!(picked.itag, 251);
+        assert_eq!(picked.mime_type, "audio/webm");
+
+        let with_premium_opus = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType": "audio/webm; codecs=\"opus\"", "url": "https://x/opus160", "bitrate": 158000, "itag": 251},
+                    {"mimeType": "audio/webm; codecs=\"opus\"", "url": "https://x/opus256", "bitrate": 256000, "itag": 774},
+                    {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/aac", "bitrate": 129000, "itag": 140}
+                ]
+            }
+        });
+        assert_eq!(pick_best_audio_format(&with_premium_opus, "high").unwrap().itag, 774);
+
+        let aac_only = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {"mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "url": "https://x/aac48", "bitrate": 48000, "itag": 139},
+                    {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "url": "https://x/aac128", "bitrate": 129000, "itag": 140}
+                ]
+            }
+        });
+        let aac = pick_best_audio_format(&aac_only, "high").expect("fallback aac");
+        assert_eq!(aac.itag, 140);
+        assert_eq!(aac.mime_type, "audio/mp4");
+
+        let muxed_only = serde_json::json!({
+            "streamingData": {
+                "formats": [
+                    {"mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "url": "https://x/mp4", "height": 360, "bitrate": 450000, "itag": 18}
+                ]
+            }
+        });
+        let muxed = pick_best_audio_format(&muxed_only, "high").expect("fallback muxed");
+        assert_eq!(muxed.itag, 18);
+        assert_eq!(muxed.mime_type, "video/mp4");
+
+        // Data Saver selects lowest usable bitrate >= 40kbps
+        let low_pick = pick_best_audio_format(&with_opus, "low").expect("low pick");
+        assert_eq!(low_pick.itag, 249);
+    }
+
+    #[test]
+    fn audio_ext_for_mime_maps_containers_correctly() {
+        assert_eq!(audio_ext_for_mime("audio/webm"), "webm");
+        assert_eq!(audio_ext_for_mime("audio/webm; codecs=\"opus\""), "webm");
+        assert_eq!(audio_ext_for_mime("audio/mp4"), "m4a");
+        assert_eq!(audio_ext_for_mime("audio/mpeg"), "mp3");
+        assert_eq!(audio_ext_for_mime("audio/flac"), "flac");
+        assert_eq!(codec_tag_from_mime("audio/webm", 251), "Opus");
+        assert_eq!(codec_tag_from_mime("audio/mp4", 140), "AAC");
     }
 
     #[tokio::test]

@@ -153,8 +153,8 @@ pub const TVHTML5_SIMPLY: YouTubeClientProfile = YouTubeClientProfile {
 };
 
 pub const PLAYBACK_FALLBACK_CLIENTS: &[YouTubeClientProfile] = &[
-    VISIONOS,
     ANDROID_VR_1_65_10,
+    VISIONOS,
 ];
 
 impl YouTubeClientProfile {

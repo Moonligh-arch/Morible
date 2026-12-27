@@ -417,6 +417,42 @@ pub fn paint_playlist_cover(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressBarStyle {
+    Wavy,
+    Flat,
+    Pill,
+    Segmented,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbStyle {
+    Dot,
+    Bar,
+    Pill,
+    Hidden,
+}
+
+/// Pure scrubbing state resolver: preview continuously during drag with zero seeks,
+/// and commit exactly once when drag stops or on a standalone click.
+pub fn resolve_scrub_interaction(
+    clicked: bool,
+    dragged: bool,
+    drag_stopped: bool,
+    pointer_ratio: Option<f32>,
+    prev_preview: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    if dragged {
+        (pointer_ratio.or(prev_preview), None)
+    } else if drag_stopped {
+        (None, pointer_ratio.or(prev_preview))
+    } else if clicked {
+        (None, pointer_ratio)
+    } else {
+        (None, None)
+    }
+}
+
 pub fn wavy_slider(
     ui: &mut Ui,
     width: f32,
@@ -425,23 +461,31 @@ pub fn wavy_slider(
     duration_secs: f32,
     playing: bool,
     phase: f64,
+    scrub_preview: &mut Option<f32>,
+    bar_style: ProgressBarStyle,
+    thumb_style: ThumbStyle,
     tokens: &ThemeTokens,
 ) -> Option<f32> {
-    let (rect, response) = ui.allocate_exact_size(vec2(width.max(60.0), height), Sense::click_and_drag());
-    let clamped = ratio.clamp(0.0, 1.0);
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width.max(60.0), height), Sense::click_and_drag());
+    let pointer_ratio = response
+        .interact_pointer_pos()
+        .map(|pos| ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
+    let (next_preview, commit_ratio) = resolve_scrub_interaction(
+        response.clicked(),
+        response.dragged(),
+        response.drag_stopped(),
+        pointer_ratio,
+        *scrub_preview,
+    );
+    *scrub_preview = next_preview;
+
+    let clamped = commit_ratio.or(next_preview).unwrap_or(ratio).clamp(0.0, 1.0);
     let cy = rect.center().y;
     let fill_x = rect.left() + clamped * rect.width();
 
-    let mut new_ratio = None;
-    if response.clicked() || response.dragged() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let r = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            new_ratio = Some(r);
-        }
-    }
-
-    if response.hovered() && duration_secs > 0.0 {
-        if let Some(pos) = response.hover_pos() {
+    if (response.hovered() || response.dragged()) && duration_secs > 0.0 {
+        if let Some(pos) = response.interact_pointer_pos().or_else(|| response.hover_pos()) {
             let hr = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
             let secs = (hr * duration_secs) as u64;
             let label = format!("{}:{:02}", secs / 60, secs % 60);
@@ -456,40 +500,80 @@ pub fn wavy_slider(
     }
 
     let painter = ui.painter();
-    painter.line_segment(
-        [pos2(rect.left(), cy), pos2(rect.right(), cy)],
-        Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
-    );
-
-    if fill_x > rect.left() + 1.0 {
-        if !playing {
-            painter.line_segment(
-                [pos2(rect.left(), cy), pos2(fill_x, cy)],
-                Stroke::new(3.2_f32, tokens.primary),
-            );
-        } else {
-            let amp = (height * 0.16).clamp(2.2, 3.8);
-            let freq = 0.095_f32;
-            let mut pts = Vec::new();
-            let mut x = rect.left();
-            while x < fill_x {
-                let y = cy + ((x - rect.left()) * freq + phase as f32).sin() * amp;
-                pts.push(pos2(x, y));
-                x += 3.5;
+    let track_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
+    match bar_style {
+        ProgressBarStyle::Pill => {
+            let bg_rect = Rect::from_min_max(pos2(rect.left(), cy - 3.0), pos2(rect.right(), cy + 3.0));
+            painter.rect_filled(bg_rect, 3.0, track_bg);
+            if fill_x > rect.left() + 1.0 {
+                let fg_rect = Rect::from_min_max(pos2(rect.left(), cy - 3.0), pos2(fill_x, cy + 3.0));
+                painter.rect_filled(fg_rect, 3.0, tokens.primary);
             }
-            let end_y = cy + ((fill_x - rect.left()) * freq + phase as f32).sin() * amp;
-            pts.push(pos2(fill_x, end_y));
-            painter.add(egui::Shape::line(pts, Stroke::new(3.2_f32, tokens.primary)));
+        }
+        ProgressBarStyle::Segmented => {
+            let segments = 24usize;
+            let gap = 3.0_f32;
+            let seg_w = ((rect.width() - gap * (segments as f32 - 1.0)) / segments as f32).max(2.0);
+            for i in 0..segments {
+                let sx = rect.left() + i as f32 * (seg_w + gap);
+                let ex = (sx + seg_w).min(rect.right());
+                let sr = Rect::from_min_max(pos2(sx, cy - 2.5), pos2(ex, cy + 2.5));
+                let col = if sx <= fill_x { tokens.primary } else { track_bg };
+                painter.rect_filled(sr, 2.0, col);
+            }
+        }
+        ProgressBarStyle::Flat | ProgressBarStyle::Wavy => {
+            painter.line_segment(
+                [pos2(rect.left(), cy), pos2(rect.right(), cy)],
+                Stroke::new(3.0_f32, track_bg),
+            );
+            if fill_x > rect.left() + 1.0 {
+                if bar_style == ProgressBarStyle::Flat || !playing {
+                    painter.line_segment(
+                        [pos2(rect.left(), cy), pos2(fill_x, cy)],
+                        Stroke::new(3.2_f32, tokens.primary),
+                    );
+                } else {
+                    let amp = (height * 0.16).clamp(2.2, 3.8);
+                    let freq = 0.095_f32;
+                    let mut pts = Vec::new();
+                    let mut x = rect.left();
+                    while x < fill_x {
+                        let y = cy + ((x - rect.left()) * freq + phase as f32).sin() * amp;
+                        pts.push(pos2(x, y));
+                        x += 3.5;
+                    }
+                    let end_y = cy + ((fill_x - rect.left()) * freq + phase as f32).sin() * amp;
+                    pts.push(pos2(fill_x, end_y));
+                    painter.add(egui::Shape::line(pts, Stroke::new(3.2_f32, tokens.primary)));
+                }
+            }
         }
     }
 
-    let thumb_r = if response.hovered() || response.dragged() {
-        7.0
-    } else {
-        5.5
-    };
-    painter.circle_filled(pos2(fill_x, cy), thumb_r, tokens.primary);
-    new_ratio
+    let hovered_or_dragged = response.hovered() || response.dragged();
+    match thumb_style {
+        ThumbStyle::Dot => {
+            let thumb_r = if hovered_or_dragged { 7.0 } else { 5.5 };
+            painter.circle_filled(pos2(fill_x, cy), thumb_r, tokens.primary);
+        }
+        ThumbStyle::Bar => {
+            let half_h = if hovered_or_dragged { 8.0 } else { 6.5 };
+            let r = Rect::from_center_size(pos2(fill_x, cy), vec2(4.0, half_h * 2.0));
+            painter.rect_filled(r, 2.0, tokens.primary);
+        }
+        ThumbStyle::Pill => {
+            let sz = if hovered_or_dragged { vec2(16.0, 9.0) } else { vec2(12.0, 7.0) };
+            let r = Rect::from_center_size(pos2(fill_x, cy), sz);
+            painter.rect_filled(r, 4.5, tokens.primary);
+        }
+        ThumbStyle::Hidden => {
+            if hovered_or_dragged {
+                painter.circle_filled(pos2(fill_x, cy), 6.0, tokens.primary);
+            }
+        }
+    }
+    commit_ratio
 }
 
 pub fn m3_volume_slider(ui: &mut Ui, value: &mut f32, width: f32, tokens: &ThemeTokens) -> bool {
@@ -797,5 +881,64 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 stroke,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_scrub_interaction;
+
+    #[test]
+    fn scrub_drag_emits_zero_seeks_during_preview_and_one_on_release() {
+        let mut preview = None;
+        let mut seek_calls = 0usize;
+
+        for ptr in [0.25_f32, 0.55_f32, 0.80_f32] {
+            let (next_preview, commit) =
+                resolve_scrub_interaction(false, true, false, Some(ptr), preview);
+            preview = next_preview;
+            assert_eq!(preview, Some(ptr));
+            assert_eq!(commit, None);
+            if commit.is_some() {
+                seek_calls += 1;
+            }
+        }
+        assert_eq!(seek_calls, 0);
+
+        // Release frame where pointer_ratio might be None falls back to last preview
+        let (next_preview, commit) = resolve_scrub_interaction(false, false, true, None, preview);
+        preview = next_preview;
+        if commit.is_some() {
+            seek_calls += 1;
+        }
+        assert_eq!(preview, None);
+        assert_eq!(commit, Some(0.80));
+        assert_eq!(seek_calls, 1);
+    }
+
+    #[test]
+    fn scrub_small_click_without_drag_commits_once() {
+        let mut seek_calls = 0usize;
+        let (preview, commit) =
+            resolve_scrub_interaction(true, false, false, Some(0.42), None);
+        if commit.is_some() {
+            seek_calls += 1;
+        }
+        assert_eq!(preview, None);
+        assert_eq!(commit, Some(0.42));
+        assert_eq!(seek_calls, 1);
+    }
+
+    #[test]
+    fn scrub_release_with_clicked_true_never_double_seeks() {
+        let mut seek_calls = 0usize;
+        let (preview, commit) =
+            resolve_scrub_interaction(true, false, true, Some(0.75), Some(0.70));
+        if commit.is_some() {
+            seek_calls += 1;
+        }
+        assert_eq!(preview, None);
+        assert_eq!(commit, Some(0.75));
+        assert_eq!(seek_calls, 1);
     }
 }

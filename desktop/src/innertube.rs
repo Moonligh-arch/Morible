@@ -2,7 +2,7 @@ use crate::clients::WEB_REMIX;
 use crate::db::{Db, TasteProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::RwLock;
 
@@ -76,6 +76,135 @@ pub struct InnerTubeClient {
     http: reqwest::Client,
     visitor_data: RwLock<Option<String>>,
     region: RwLock<String>,
+}
+
+fn shuffle_pool(pool: &mut [TrackItem], seed: u64) {
+    if pool.len() <= 1 {
+        return;
+    }
+    let mut rng = seed | 1;
+    for i in (1..pool.len()).rev() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let j = rng as usize % (i + 1);
+        pool.swap(i, j);
+    }
+}
+
+fn mix_artist_key(track: &TrackItem) -> String {
+    let cleaned = clean_primary_artist_name(&track.artist).to_ascii_lowercase();
+    if cleaned.is_empty() {
+        format!("vid:{}", track.video_id)
+    } else {
+        cleaned
+    }
+}
+
+/// Builds a 70/30 familiar-vs-discovery mix with strict Artist Diversity Cap and 3-pass fallback:
+/// Pass 1: up to 70% familiar + 30% discovery respecting `exclude_ids`, `cooldown_ids`, and `max_per_artist`.
+/// Pass 2: backfill any shortfall from remaining familiar/discovery still respecting `cooldown_ids` and `max_per_artist`.
+/// Pass 3: if still below `target`, relax `cooldown_ids` while keeping `exclude_ids` and `max_per_artist`.
+pub fn build_diverse_mix(
+    mut familiar: Vec<TrackItem>,
+    mut discovery: Vec<TrackItem>,
+    exclude_ids: &HashSet<String>,
+    cooldown_ids: &HashSet<String>,
+    target: usize,
+    max_per_artist: usize,
+    seed: u64,
+) -> Vec<TrackItem> {
+    if target == 0 {
+        return Vec::new();
+    }
+    shuffle_pool(&mut familiar, seed);
+    shuffle_pool(&mut discovery, seed.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15);
+
+    let familiar_quota = (target * 70 + 50) / 100;
+    let discovery_quota = target.saturating_sub(familiar_quota);
+
+    let mut seen_ids: HashSet<String> = exclude_ids.clone();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+    let mut fam_picked: Vec<TrackItem> = Vec::with_capacity(familiar_quota);
+    let mut disc_picked: Vec<TrackItem> = Vec::with_capacity(discovery_quota);
+
+    let mut try_take = |t: &TrackItem, respect_cooldown: bool| -> bool {
+        if seen_ids.contains(&t.video_id) {
+            return false;
+        }
+        if respect_cooldown && cooldown_ids.contains(&t.video_id) {
+            return false;
+        }
+        let akey = mix_artist_key(t);
+        let cnt = artist_counts.get(&akey).copied().unwrap_or(0);
+        if cnt >= max_per_artist {
+            return false;
+        }
+        seen_ids.insert(t.video_id.clone());
+        artist_counts.insert(akey, cnt + 1);
+        true
+    };
+
+    // Pass 1: 70/30 quotas with cooldown & artist cap
+    for t in &familiar {
+        if fam_picked.len() >= familiar_quota {
+            break;
+        }
+        if try_take(t, true) {
+            fam_picked.push(t.clone());
+        }
+    }
+    for t in &discovery {
+        if disc_picked.len() >= discovery_quota {
+            break;
+        }
+        if try_take(t, true) {
+            disc_picked.push(t.clone());
+        }
+    }
+
+    // Interleave familiar & discovery cleanly (approx every 2-3 familiar tracks, 1 discovery)
+    let mut out = Vec::with_capacity(target);
+    let mut fi = 0usize;
+    let mut di = 0usize;
+    while fi < fam_picked.len() || di < disc_picked.len() {
+        for _ in 0..2 {
+            if fi < fam_picked.len() {
+                out.push(fam_picked[fi].clone());
+                fi += 1;
+            }
+        }
+        if di < disc_picked.len() {
+            out.push(disc_picked[di].clone());
+            di += 1;
+        }
+    }
+
+    // Pass 2: backfill shortfall within cooldown & artist cap
+    if out.len() < target {
+        for t in familiar.iter().chain(discovery.iter()) {
+            if out.len() >= target {
+                break;
+            }
+            if try_take(t, true) {
+                out.push(t.clone());
+            }
+        }
+    }
+
+    // Pass 3: relax cooldown if candidate pool was smaller than target
+    if out.len() < target {
+        for t in familiar.iter().chain(discovery.iter()) {
+            if out.len() >= target {
+                break;
+            }
+            if try_take(t, false) {
+                out.push(t.clone());
+            }
+        }
+    }
+
+    out
 }
 
 impl InnerTubeClient {
@@ -171,6 +300,7 @@ impl InnerTubeClient {
     ) -> Result<PersonalizedHome, String> {
         let taste = db.get_taste_profile()?;
         let disliked = db.list_disliked_ids()?;
+        let cooldown_ids = db.list_recent_played_ids(3 * 3600).unwrap_or_default();
         let gl = self.region_code();
 
         let rot = std::time::SystemTime::now()
@@ -200,6 +330,10 @@ impl InnerTubeClient {
             "JP" => "top hits Japan",
             "KR" => "K-Pop top hits",
             _ => "top music hits",
+        };
+        let disc_query = match top_artist_1.as_deref() {
+            Some(a) => format!("{} mix", a),
+            None => cold_query.to_string(),
         };
 
         let quick_fut = async {
@@ -236,6 +370,12 @@ impl InnerTubeClient {
                 None => None,
             }
         };
+        let discovery_fut = async {
+            self.search(&disc_query, "songs", cookie)
+                .await
+                .map(|r| r.tracks)
+                .unwrap_or_default()
+        };
         let editorial_fut = async {
             if include_editorial {
                 self.get_home(cookie).await.unwrap_or_default()
@@ -244,51 +384,48 @@ impl InnerTubeClient {
             }
         };
 
-        let (quick_res, videos_res, art1_res, art2_res, editorial_sections) =
-            tokio::join!(quick_fut, videos_fut, artist1_fut, artist2_fut, editorial_fut);
+        let (quick_res, videos_res, art1_res, art2_res, disc_tracks, editorial_sections) =
+            tokio::join!(quick_fut, videos_fut, artist1_fut, artist2_fut, discovery_fut, editorial_fut);
 
-        let mut seen_quick = HashSet::new();
-        let mut quick_picks: Vec<TrackItem> = quick_res
+        let mut familiar_pool: Vec<TrackItem> = quick_res
             .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !t.thumbnail.is_empty())
+            .collect();
+        for (_, tracks) in [&art1_res, &art2_res].into_iter().flatten() {
+            familiar_pool.extend(tracks.iter().filter(|t| !t.thumbnail.is_empty()).cloned());
+        }
+
+        let top3_lower: HashSet<String> = taste
+            .top_artists
+            .iter()
+            .take(3)
+            .map(|a| a.name.to_ascii_lowercase())
+            .collect();
+        let mut discovery_pool: Vec<TrackItem> = disc_tracks
             .into_iter()
             .filter(|t| {
                 !t.thumbnail.is_empty()
-                    && !disliked.contains(&t.video_id)
-                    && seen_quick.insert(t.video_id.clone())
+                    && !top3_lower.contains(&clean_primary_artist_name(&t.artist).to_ascii_lowercase())
             })
-            .take(10)
             .collect();
+        if discovery_pool.len() < 8 {
+            if let Ok(sr) = self.search(cold_query, "songs", cookie).await {
+                discovery_pool.extend(sr.tracks.into_iter().filter(|t| !t.thumbnail.is_empty()));
+            }
+        }
 
-        if quick_picks.len() < 8 {
-            for (_, tracks) in [&art1_res, &art2_res].into_iter().flatten() {
-                for t in tracks {
-                    if quick_picks.len() >= 10 {
-                        break;
-                    }
-                    if !t.thumbnail.is_empty()
-                        && !disliked.contains(&t.video_id)
-                        && seen_quick.insert(t.video_id.clone())
-                    {
-                        quick_picks.push(t.clone());
-                    }
-                }
-            }
-        }
-        if quick_picks.len() < 8 {
-            if let Ok(sr) = self.search("top music hits", "songs", cookie).await {
-                for t in sr.tracks {
-                    if quick_picks.len() >= 10 {
-                        break;
-                    }
-                    if !t.thumbnail.is_empty()
-                        && !disliked.contains(&t.video_id)
-                        && seen_quick.insert(t.video_id.clone())
-                    {
-                        quick_picks.push(t);
-                    }
-                }
-            }
-        }
+        let quick_picks = build_diverse_mix(
+            familiar_pool,
+            discovery_pool,
+            &disliked,
+            &cooldown_ids,
+            20,
+            2,
+            rot as u64,
+        );
+        let seen_quick: HashSet<String> =
+            quick_picks.iter().map(|t| t.video_id.clone()).collect();
 
         let recommended_videos: Vec<TrackItem> = videos_res
             .map(|r| r.tracks)
@@ -336,10 +473,11 @@ impl InnerTubeClient {
         &self,
         seed_video_id: &str,
         exclude_ids: &HashSet<String>,
+        cooldown_ids: &HashSet<String>,
         taste: &TasteProfile,
         cookie: Option<&str>,
     ) -> Result<Vec<TrackItem>, String> {
-        let mut candidates = self
+        let mut familiar = self
             .get_up_next(seed_video_id, None, cookie)
             .await
             .unwrap_or_default();
@@ -349,53 +487,38 @@ impl InnerTubeClient {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1);
 
-        // Rotate across taste artists so queue recommendations evolve beyond dashboard songs.
+        let mut discovery = Vec::new();
         if !taste.top_artists.is_empty() {
             let n_art = taste.top_artists.len();
             let idx = (seed_num as usize / 3) % n_art;
             if let Some(artist) = taste.top_artists.get(idx) {
                 if let Ok(sr) = self.search(&artist.name, "songs", cookie).await {
-                    candidates.extend(sr.tracks);
+                    familiar.extend(sr.tracks);
                 }
             }
-            let fresh_count = candidates
-                .iter()
-                .filter(|t| !exclude_ids.contains(&t.video_id))
-                .count();
-            if fresh_count < 12 && n_art > 1 {
-                let idx2 = (idx + 1) % n_art;
-                if let Some(artist2) = taste.top_artists.get(idx2) {
-                    if let Ok(sr) = self.search(&artist2.name, "songs", cookie).await {
-                        candidates.extend(sr.tracks);
-                    }
+            if let Some(disc_artist) = taste.top_artists.get((idx + 1) % n_art) {
+                let q = format!("{} mix", disc_artist.name);
+                if let Ok(sr) = self.search(&q, "songs", cookie).await {
+                    discovery.extend(sr.tracks);
                 }
             }
+        } else if let Ok(sr) = self.search("top music hits", "songs", cookie).await {
+            discovery.extend(sr.tracks);
         }
 
-        let mut seen = exclude_ids.clone();
-        let mut filtered: Vec<TrackItem> = candidates
-            .into_iter()
-            .filter(|t| seen.insert(t.video_id.clone()))
-            .map(|mut t| {
-                t.is_autoplay = true;
-                t
-            })
-            .collect();
-
-        // Keep top radio match first if present, lightly shuffle the rest for variety.
-        if filtered.len() > 3 {
-            let mut rng = seed_num | 1;
-            for i in (2..filtered.len()).rev() {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                let j = 1 + (rng as usize % i);
-                filtered.swap(i, j);
-            }
+        let mut mixed = build_diverse_mix(
+            familiar,
+            discovery,
+            exclude_ids,
+            cooldown_ids,
+            15,
+            2,
+            seed_num,
+        );
+        for t in &mut mixed {
+            t.is_autoplay = true;
         }
-
-        filtered.truncate(15);
-        Ok(filtered)
+        Ok(mixed)
     }
 
     pub async fn search(
@@ -540,6 +663,69 @@ impl InnerTubeClient {
     }
 }
 
+fn has_word_marker(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+pub fn is_placeholder_artist(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    if matches!(
+        s.as_str(),
+        "" | "-"
+            | "song"
+            | "video"
+            | "ep"
+            | "single"
+            | "album"
+            | "unknown artist"
+            | "youtube music"
+            | "audio"
+            | "playlist"
+            | "podcast"
+            | "live"
+    ) {
+        return true;
+    }
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        const VIEW_MARKERS: [&str; 11] = [
+            "views",
+            "view",
+            "plays",
+            "play",
+            "watching",
+            "listeners",
+            "penayangan",
+            "ditonton",
+            "kali diputar",
+            "diputar",
+            "pendengar",
+        ];
+        return VIEW_MARKERS.iter().any(|m| has_word_marker(&s, m));
+    }
+    false
+}
+
+pub fn sanitize_artist_from_parts<'a, I: IntoIterator<Item = &'a str>>(parts: I) -> String {
+    parts
+        .into_iter()
+        .map(str::trim)
+        .find(|part| !part.is_empty() && !looks_like_duration(part) && !is_placeholder_artist(part))
+        .map(str::to_string)
+        .unwrap_or_else(|| "-".to_string())
+}
+
 pub fn clean_primary_artist_name(raw: &str) -> String {
     let mut s = raw.trim();
     if let Some(stripped) = s.strip_suffix(" - Topic") {
@@ -551,10 +737,7 @@ pub fn clean_primary_artist_name(raw: &str) -> String {
         }
     }
     let low = s.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "" | "unknown artist" | "youtube music" | "song" | "video" | "you"
-    ) {
+    if is_placeholder_artist(s) || low == "you" {
         String::new()
     } else {
         s.to_string()
@@ -761,17 +944,15 @@ fn parse_responsive_item(renderer: &Value, fallback_thumb: &str) -> Option<HomeI
         let is_video = video_type == "MUSIC_VIDEO_TYPE_OMV"
             || video_type == "MUSIC_VIDEO_TYPE_UGC"
             || subtitle_parts.iter().any(|s| s.eq_ignore_ascii_case("Video"));
-        let artist_str = if !artists.is_empty() {
-            artists.join(", ")
+        let clean_artists: Vec<String> = artists
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !is_placeholder_artist(a))
+            .collect();
+        let artist_str = if !clean_artists.is_empty() {
+            clean_artists.join(", ")
         } else {
-            subtitle_parts
-                .iter()
-                .find(|s| {
-                    !looks_like_duration(s)
-                        && !["Song", "Video", "EP", "Single", "Album"].contains(&s.as_str())
-                })
-                .cloned()
-                .unwrap_or_else(|| "Unknown Artist".to_string())
+            sanitize_artist_from_parts(subtitle_parts.iter().map(String::as_str))
         };
         let duration_secs = parse_duration_secs(&duration_text);
         return Some(HomeItem::Track(TrackItem {
@@ -835,24 +1016,18 @@ fn parse_two_row_item(renderer: &Value) -> Option<HomeItem> {
             .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let sub_low = subtitle.to_ascii_lowercase();
         let is_video = video_type == "MUSIC_VIDEO_TYPE_OMV"
             || video_type == "MUSIC_VIDEO_TYPE_UGC"
-            || subtitle.to_ascii_lowercase().contains("views");
-        let clean_artist = subtitle
-            .split('•')
-            .next()
-            .unwrap_or(&subtitle)
-            .trim()
-            .to_string();
+            || sub_low.contains("views")
+            || sub_low.contains("penayangan")
+            || sub_low.contains("ditonton");
+        let clean_artist = sanitize_artist_from_parts(subtitle.split('•'));
         let artist_id = extract_artist_id_from_runs(renderer.get("subtitle"));
         return Some(HomeItem::Track(TrackItem {
             video_id: vid.to_string(),
             title,
-            artist: if clean_artist.is_empty() {
-                "YouTube Music".into()
-            } else {
-                clean_artist
-            },
+            artist: clean_artist,
             artist_id,
             album: String::new(),
             album_id: None,
@@ -1011,11 +1186,13 @@ fn collect_search_items(val: &Value, tracks: &mut Vec<TrackItem>, cards: &mut Ve
                     let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
                         || mv_type == "MUSIC_VIDEO_TYPE_UGC"
                         || sub_low.contains("video")
-                        || sub_low.contains("views");
+                        || sub_low.contains("views")
+                        || sub_low.contains("penayangan")
+                        || sub_low.contains("ditonton");
                     tracks.push(TrackItem {
                         video_id: vid.to_string(),
                         title,
-                        artist: subtitle.split('•').next().unwrap_or("YouTube Music").trim().into(),
+                        artist: sanitize_artist_from_parts(subtitle.split('•')),
                         artist_id: None,
                         album: String::new(),
                         album_id: None,
@@ -1173,8 +1350,15 @@ fn parse_panel_video_renderer(r: &Value) -> Option<TrackItem> {
     let artist_id = extract_artist_id_from_runs(byline_val);
     let byline = runs_text(byline_val);
     let parts: Vec<&str> = byline.split('•').map(str::trim).collect();
-    let artist = parts.first().copied().unwrap_or("Unknown Artist").to_string();
-    let album = parts.get(1).copied().unwrap_or("").to_string();
+    let artist = sanitize_artist_from_parts(parts.iter().copied());
+    let album = parts
+        .iter()
+        .copied()
+        .skip_while(|&p| p != artist.as_str())
+        .skip(1)
+        .find(|p| !p.is_empty() && !looks_like_duration(p) && !is_placeholder_artist(p))
+        .unwrap_or("")
+        .to_string();
     let duration_text = runs_text(r.get("lengthText"));
     let duration_secs = parse_duration_secs(&duration_text);
     let thumbnail = best_thumbnail(r.get("thumbnail"));
@@ -1182,9 +1366,12 @@ fn parse_panel_video_renderer(r: &Value) -> Option<TrackItem> {
         .pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let byline_low = byline.to_ascii_lowercase();
     let is_video = mv_type == "MUSIC_VIDEO_TYPE_OMV"
         || mv_type == "MUSIC_VIDEO_TYPE_UGC"
-        || byline.to_ascii_lowercase().contains("views");
+        || byline_low.contains("views")
+        || byline_low.contains("penayangan")
+        || byline_low.contains("ditonton");
     Some(TrackItem {
         video_id,
         title,
@@ -1362,6 +1549,148 @@ mod tests {
         assert_eq!(panel_tracks.len(), 1);
         assert_eq!(panel_tracks[0].video_id, "atv_song_123");
         assert!(panel_tracks[0].is_video);
+    }
+
+    #[test]
+    fn placeholder_artist_handles_case_spaces_english_and_indonesian_views() {
+        for bad in [
+            "",
+            "   ",
+            "-",
+            "  Song  ",
+            "VIDEO",
+            "Album",
+            "Ep",
+            "Single",
+            "Unknown Artist",
+            "YouTube Music",
+            "Audio",
+            "Playlist",
+            "Podcast",
+            "Live",
+            "41M views",
+            "1.2K plays",
+            "900 watching",
+            "1,2 rb penayangan",
+            "450 rb x ditonton",
+            "12 jt kali diputar",
+            "2,4 jt pendengar",
+        ] {
+            assert!(is_placeholder_artist(bad), "expected placeholder for {:?}", bad);
+        }
+
+        for real in [
+            "Dendi Nata",
+            "Rony Parulian",
+            "21 Savage",
+            "5 Seconds of Summer",
+            "100 gecs",
+            "Coldplay",
+        ] {
+            assert!(!is_placeholder_artist(real), "false positive on real artist {:?}", real);
+        }
+    }
+
+    #[test]
+    fn parsers_skip_song_video_labels_and_fallback_to_dash() {
+        let two_row_song = json!({
+            "title": {"runs": [{"text": "Tak Ada Ujungnya"}]},
+            "subtitle": {"runs": [{"text": "Song • Rony Parulian"}]},
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {"thumbnails": [{"url": "https://img.test/a.jpg", "width": 120, "height": 120}]}
+                }
+            },
+            "navigationEndpoint": {"watchEndpoint": {"videoId": "vid1"}}
+        });
+        let Some(HomeItem::Track(t1)) = parse_two_row_item(&two_row_song) else {
+            panic!("expected TrackItem");
+        };
+        assert_eq!(t1.artist, "Rony Parulian");
+
+        let two_row_views = json!({
+            "title": {"runs": [{"text": "Sambutlah"}]},
+            "subtitle": {"runs": [{"text": "Video • 41M views"}]},
+            "thumbnailRenderer": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {"thumbnails": [{"url": "https://img.test/b.jpg", "width": 120, "height": 120}]}
+                }
+            },
+            "navigationEndpoint": {"watchEndpoint": {"videoId": "vid2"}}
+        });
+        let Some(HomeItem::Track(t2)) = parse_two_row_item(&two_row_views) else {
+            panic!("expected TrackItem");
+        };
+        assert_eq!(t2.artist, "-");
+        assert!(t2.is_video);
+
+        let panel_id_views = json!({
+            "videoId": "vid3",
+            "title": {"runs": [{"text": "Lagu"}]},
+            "longBylineText": {"runs": [{"text": "Video • 1,2 rb penayangan"}]},
+            "lengthText": {"runs": [{"text": "3:20"}]}
+        });
+        let t3 = parse_panel_video_renderer(&panel_id_views).expect("panel track");
+        assert_eq!(t3.artist, "-");
+        assert_eq!(t3.album, "");
+        assert!(t3.is_video);
+
+        let panel_empty = json!({
+            "videoId": "vid4",
+            "title": {"runs": [{"text": "Tanpa Sub"}]},
+            "longBylineText": {"runs": []}
+        });
+        let t4 = parse_panel_video_renderer(&panel_empty).expect("panel track");
+        assert_eq!(t4.artist, "-");
+    }
+
+    #[test]
+    fn diverse_mix_enforces_70_30_artist_cap_and_cooldown_fallback() {
+        let mk = |id: &str, artist: &str| TrackItem {
+            video_id: id.into(),
+            title: id.into(),
+            artist: artist.into(),
+            artist_id: None,
+            album: String::new(),
+            album_id: None,
+            thumbnail: "https://t/a.jpg".into(),
+            duration_secs: 200,
+            duration_text: "3:20".into(),
+            is_video: false,
+            is_autoplay: false,
+        };
+
+        let mut familiar = Vec::new();
+        for i in 0..5 {
+            familiar.push(mk(&format!("spam_{}", i), "Spam Artist"));
+        }
+        for i in 0..16 {
+            familiar.push(mk(&format!("fam_{}", i), &format!("FamArtist{}", i % 10)));
+        }
+        let mut discovery = Vec::new();
+        for i in 0..10 {
+            discovery.push(mk(&format!("disc_{}", i), &format!("DiscArtist{}", i)));
+        }
+
+        let exclude: HashSet<String> = ["fam_0"].into_iter().map(str::to_string).collect();
+        let cooldown: HashSet<String> = ["disc_0"].into_iter().map(str::to_string).collect();
+
+        let mix = build_diverse_mix(familiar, discovery, &exclude, &cooldown, 20, 2, 42);
+        assert_eq!(mix.len(), 20);
+        assert!(!mix.iter().any(|t| t.video_id == "fam_0"));
+        assert!(!mix.iter().any(|t| t.video_id == "disc_0"));
+
+        let spam_count = mix.iter().filter(|t| t.artist == "Spam Artist").count();
+        assert!(spam_count <= 2, "artist diversity cap violated: {}", spam_count);
+        let disc_count = mix.iter().filter(|t| t.video_id.starts_with("disc_")).count();
+        assert_eq!(disc_count, 6);
+
+        // Cooldown fallback relaxes cooldown when pool is small
+        let small_fam = vec![mk("c1", "A"), mk("c2", "B")];
+        let small_disc = vec![mk("c3", "C")];
+        let full_cd: HashSet<String> = ["c1", "c2", "c3"].into_iter().map(str::to_string).collect();
+        let relaxed = build_diverse_mix(small_fam, small_disc, &HashSet::new(), &full_cd, 3, 2, 7);
+        assert_eq!(relaxed.len(), 3);
     }
 
     #[tokio::test]
