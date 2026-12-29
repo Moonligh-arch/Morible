@@ -3656,15 +3656,30 @@ impl MoribleApp {
                 .unwrap_or_else(|| "Segoe UI".into());
             ui.label(RichText::new("Font Family").size(14.0).strong());
             ui.add_space(6.0);
+            let default_font_label = if cfg!(target_os = "windows") {
+                "Segoe UI"
+            } else {
+                "System"
+            };
             ui.horizontal_wrapped(|ui| {
-                for fam in ["Segoe UI", "Arial", "Calibri", "Consolas", "Georgia", "Custom"] {
-                    if m3_chip(ui, fam, cur_font == fam, &tokens).clicked() {
+                for fam in [default_font_label, "Arial", "Calibri", "Consolas", "Georgia", "Custom"] {
+                    let selected = if fam == default_font_label {
+                        cur_font == "Segoe UI" || cur_font == "System"
+                    } else {
+                        cur_font == fam
+                    };
+                    if m3_chip(ui, fam, selected, &tokens).clicked() {
                         self.save_setting("font_family", fam);
                         self.apply_customization(ctx, true);
                     }
                 }
             });
             if cur_font == "Custom" {
+                let font_hint = if cfg!(target_os = "windows") {
+                    "C:\\Windows\\Fonts\\yourfont.ttf"
+                } else {
+                    "/usr/share/fonts/yourfont.ttf"
+                };
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     Frame::NONE
@@ -3676,7 +3691,7 @@ impl MoribleApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.custom_font_input)
                                     .frame(false)
-                                    .hint_text("C:\\Windows\\Fonts\\yourfont.ttf")
+                                    .hint_text(font_hint)
                                     .desired_width(320.0),
                             );
                         });
@@ -5382,6 +5397,7 @@ impl eframe::App for MoribleApp {
         self.was_minimized = minimized;
         let low_ram = self.bool_setting("low_ram_mode", true);
         let min_video_iv = if self.np_open { 40 } else { 100 };
+        self.video.set_max_height(if low_ram { 360 } else { 480 });
         self.video.sync_playback(
             self.audio.position().as_millis() as i64,
             self.audio.is_playing() && self.video_mode && !minimized,
@@ -6239,21 +6255,59 @@ fn parse_thumb_style(s: &str, low_ram: bool) -> ThumbStyle {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn resolve_linux_font_via_fc_match(pattern: &str) -> Option<String> {
+    let out = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", pattern])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() || !std::path::Path::new(&path).is_file() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
 fn font_path_for_choice(choice: &str, custom_path: &str) -> Option<String> {
-    match choice {
-        "Arial" => Some("C:\\Windows\\Fonts\\arial.ttf".to_string()),
-        "Calibri" => Some("C:\\Windows\\Fonts\\calibri.ttf".to_string()),
-        "Consolas" => Some("C:\\Windows\\Fonts\\consola.ttf".to_string()),
-        "Georgia" => Some("C:\\Windows\\Fonts\\georgia.ttf".to_string()),
-        "Custom" => {
-            let trimmed = custom_path.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
+    #[cfg(target_os = "windows")]
+    {
+        match choice {
+            "Arial" => Some("C:\\Windows\\Fonts\\arial.ttf".to_string()),
+            "Calibri" => Some("C:\\Windows\\Fonts\\calibri.ttf".to_string()),
+            "Consolas" => Some("C:\\Windows\\Fonts\\consola.ttf".to_string()),
+            "Georgia" => Some("C:\\Windows\\Fonts\\georgia.ttf".to_string()),
+            "Custom" => {
+                let trimmed = custom_path.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
             }
+            _ => None,
         }
-        _ => None,
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match choice {
+            "Arial" => resolve_linux_font_via_fc_match("Arial:sans-serif"),
+            "Calibri" => resolve_linux_font_via_fc_match("Carlito:sans-serif"),
+            "Consolas" => resolve_linux_font_via_fc_match("monospace"),
+            "Georgia" => resolve_linux_font_via_fc_match("serif"),
+            "Custom" => {
+                let trimmed = custom_path.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => resolve_linux_font_via_fc_match("sans-serif"),
+        }
     }
 }
 
@@ -6273,19 +6327,35 @@ fn load_windows_fonts_custom(ctx: &egui::Context, custom_font_path: Option<&str>
             }
         }
     }
-    if let Ok(reg) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        fonts.font_data.insert("segoe_ui".into(), Arc::new(FontData::from_owned(reg)));
-        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-            let insert_idx = usize::from(fonts.font_data.contains_key("studio_custom"));
-            fam.insert(insert_idx.min(fam.len()), "segoe_ui".into());
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(reg) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+            fonts.font_data.insert("segoe_ui".into(), Arc::new(FontData::from_owned(reg)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                let insert_idx = usize::from(fonts.font_data.contains_key("studio_custom"));
+                fam.insert(insert_idx.min(fam.len()), "segoe_ui".into());
+            }
+        }
+        if let Ok(icons) = std::fs::read("C:\\Windows\\Fonts\\SegoeIcons.ttf") {
+            fonts.font_data.insert("fluent_icons".into(), Arc::new(FontData::from_owned(icons)));
+            fonts
+                .families
+                .insert(FontFamily::Name("icons".into()), vec!["fluent_icons".into()]);
+            HAS_FLUENT_ICONS.store(true, Ordering::Relaxed);
         }
     }
-    if let Ok(icons) = std::fs::read("C:\\Windows\\Fonts\\SegoeIcons.ttf") {
-        fonts.font_data.insert("fluent_icons".into(), Arc::new(FontData::from_owned(icons)));
-        fonts
-            .families
-            .insert(FontFamily::Name("icons".into()), vec!["fluent_icons".into()]);
-        HAS_FLUENT_ICONS.store(true, Ordering::Relaxed);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !fonts.font_data.contains_key("studio_custom") {
+            if let Some(sys_path) = resolve_linux_font_via_fc_match("sans-serif") {
+                if let Ok(reg) = std::fs::read(sys_path) {
+                    fonts.font_data.insert("system_sans".into(), Arc::new(FontData::from_owned(reg)));
+                    if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                        fam.insert(0, "system_sans".into());
+                    }
+                }
+            }
+        }
     }
     ctx.set_fonts(fonts);
 }

@@ -120,6 +120,46 @@ fn select_windows_exe_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     exe_assets.into_iter().next()
 }
 
+fn select_linux_binary_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains("desktop")
+            && lower.contains("linux")
+            && !lower.ends_with(".tar.gz")
+            && !lower.ends_with(".tgz")
+            && !lower.ends_with(".zip")
+            && !lower.ends_with(".sha256")
+            && !lower.ends_with(".txt")
+            && !lower.ends_with(".sig")
+            && !lower.ends_with(".exe")
+            && !lower.ends_with(".apk")
+    })
+}
+
+fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    #[cfg(target_os = "windows")]
+    {
+        select_windows_exe_asset(assets)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        select_linux_binary_asset(assets)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = assets;
+        None
+    }
+}
+
+pub fn is_valid_executable_header(magic: &[u8], is_windows: bool) -> bool {
+    if is_windows {
+        magic.len() >= 2 && &magic[..2] == b"MZ"
+    } else {
+        magic.len() >= 4 && &magic[..4] == b"\x7fELF"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AtomEntry {
     tag: String,
@@ -242,13 +282,28 @@ async fn check_via_atom_feed(http: &reqwest::Client) -> Result<UpdateCheckResult
     };
 
     if is_newer(&best.version, CURRENT_VERSION) {
-        let mut candidates = vec![format!("Morible-Desktop-v{}-windows-x64.exe", best.version)];
-        if best.ver_tuple.2 == 0 {
-            candidates.push(format!(
-                "Morible-Desktop-v{}.{}.0-windows-x64.exe",
-                best.ver_tuple.0, best.ver_tuple.1
-            ));
-        }
+        let mut candidates = if cfg!(target_os = "windows") {
+            let mut c = vec![format!("Morible-Desktop-v{}-windows-x64.exe", best.version)];
+            if best.ver_tuple.2 == 0 {
+                c.push(format!(
+                    "Morible-Desktop-v{}.{}.0-windows-x64.exe",
+                    best.ver_tuple.0, best.ver_tuple.1
+                ));
+            }
+            c
+        } else if cfg!(target_os = "linux") {
+            let mut c = vec![format!("Morible-Desktop-v{}-linux-x64", best.version)];
+            if best.ver_tuple.2 == 0 {
+                c.push(format!(
+                    "Morible-Desktop-v{}.{}.0-linux-x64",
+                    best.ver_tuple.0, best.ver_tuple.1
+                ));
+            }
+            c
+        } else {
+            Vec::new()
+        };
+        let _ = &mut candidates;
 
         let mut found: (Option<String>, Option<String>, u64) = (None, None, 0);
         for candidate_name in candidates {
@@ -328,7 +383,8 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
             continue;
         }
         let is_desktop = r.tag_name.to_ascii_lowercase().starts_with("desktop")
-            || select_windows_exe_asset(&r.assets).is_some();
+            || select_windows_exe_asset(&r.assets).is_some()
+            || select_linux_binary_asset(&r.assets).is_some();
         if !is_desktop {
             continue;
         }
@@ -354,7 +410,7 @@ pub async fn check_for_updates(http: &reqwest::Client) -> Result<UpdateCheckResu
     };
 
     if is_newer(&best_ver, CURRENT_VERSION) {
-        let asset = select_windows_exe_asset(&rel.assets);
+        let asset = select_platform_asset(&rel.assets);
         let info = ReleaseInfo {
             tag: rel.tag_name.clone(),
             version: best_ver,
@@ -387,9 +443,14 @@ pub async fn download_update_exe(
     let url = info
         .download_url
         .as_deref()
-        .ok_or_else(|| "No Windows .exe asset attached to this release".to_string())?;
+        .ok_or_else(|| "No compatible desktop binary asset attached to this release".to_string())?;
 
-    let dest = std::env::temp_dir().join(format!("Morible-Desktop-update-{}.exe", info.version));
+    let dest_name = if cfg!(target_os = "windows") {
+        format!("Morible-Desktop-update-{}.exe", info.version)
+    } else {
+        format!("Morible-Desktop-update-{}", info.version)
+    };
+    let dest = std::env::temp_dir().join(dest_name);
     let _ = std::fs::remove_file(&dest);
 
     let resp = http
@@ -455,12 +516,24 @@ pub async fn download_update_exe(
         ));
     }
 
-    let mut magic = [0u8; 2];
+    let mut magic = [0u8; 4];
     let mut f = std::fs::File::open(&dest).map_err(|e| e.to_string())?;
-    if f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+    let read_n = f.read(&mut magic).unwrap_or(0);
+    if !is_valid_executable_header(&magic[..read_n], cfg!(target_os = "windows")) {
         drop(f);
         let _ = std::fs::remove_file(&dest);
-        return Err("Downloaded file is not a valid Windows executable".into());
+        return Err("Downloaded file is not a valid executable for this platform".into());
+    }
+    drop(f);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dest)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dest, perms).map_err(|e| e.to_string())?;
     }
 
     Ok(dest)
@@ -471,7 +544,10 @@ pub fn is_dev_build() -> bool {
         return true;
     }
     std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\target\\debug\\"))
+        .map(|p| {
+            let low = p.to_string_lossy().to_ascii_lowercase();
+            low.contains("\\target\\debug\\") || low.contains("/target/debug/")
+        })
         .unwrap_or(false)
 }
 
@@ -493,49 +569,88 @@ pub fn launch_self_replace_and_restart(new_exe: &Path) -> Result<(), String> {
     let backup_exe = PathBuf::from(backup_os);
     let pid = std::process::id();
 
-    let script_path = std::env::temp_dir().join("morible_updater.cmd");
-    let script = format!(
-        "@echo off\r\n\
-         set \"PID={pid}\"\r\n\
-         set \"OLD={old}\"\r\n\
-         set \"NEW={new}\"\r\n\
-         set \"BAK={bak}\"\r\n\
-         set /a RETRIES=0\r\n\
-         :waitloop\r\n\
-         tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
-         if not errorlevel 1 (\r\n\
-             set /a RETRIES+=1\r\n\
-             if %RETRIES% GTR 40 goto replace\r\n\
-             ping 127.0.0.1 -n 2 >NUL\r\n\
-             goto waitloop\r\n\
-         )\r\n\
-         :replace\r\n\
-         if exist \"%BAK%\" del /F /Q \"%BAK%\" >NUL 2>&1\r\n\
-         move /Y \"%OLD%\" \"%BAK%\" >NUL 2>&1\r\n\
-         move /Y \"%NEW%\" \"%OLD%\" >NUL 2>&1\r\n\
-         if errorlevel 1 (\r\n\
-             if exist \"%BAK%\" move /Y \"%BAK%\" \"%OLD%\" >NUL 2>&1\r\n\
-             goto cleanup\r\n\
-         )\r\n\
-         start \"\" \"%OLD%\"\r\n\
-         :cleanup\r\n\
-         del /F /Q \"%~f0\" >NUL 2>&1\r\n",
-        pid = pid,
-        old = cur_exe.display(),
-        new = new_exe.display(),
-        bak = backup_exe.display()
-    );
-
-    std::fs::write(&script_path, script)
-        .map_err(|e| format!("Failed writing updater helper script: {}", e))?;
-
     #[cfg(target_os = "windows")]
     {
+        let script_path = std::env::temp_dir().join("morible_updater.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             set \"PID={pid}\"\r\n\
+             set \"OLD={old}\"\r\n\
+             set \"NEW={new}\"\r\n\
+             set \"BAK={bak}\"\r\n\
+             set /a RETRIES=0\r\n\
+             :waitloop\r\n\
+             tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
+             if not errorlevel 1 (\r\n\
+                 set /a RETRIES+=1\r\n\
+                 if %RETRIES% GTR 40 goto replace\r\n\
+                 ping 127.0.0.1 -n 2 >NUL\r\n\
+                 goto waitloop\r\n\
+             )\r\n\
+             :replace\r\n\
+             if exist \"%BAK%\" del /F /Q \"%BAK%\" >NUL 2>&1\r\n\
+             move /Y \"%OLD%\" \"%BAK%\" >NUL 2>&1\r\n\
+             move /Y \"%NEW%\" \"%OLD%\" >NUL 2>&1\r\n\
+             if errorlevel 1 (\r\n\
+                 if exist \"%BAK%\" move /Y \"%BAK%\" \"%OLD%\" >NUL 2>&1\r\n\
+                 goto cleanup\r\n\
+             )\r\n\
+             start \"\" \"%OLD%\"\r\n\
+             :cleanup\r\n\
+             del /F /Q \"%~f0\" >NUL 2>&1\r\n",
+            pid = pid,
+            old = cur_exe.display(),
+            new = new_exe.display(),
+            bak = backup_exe.display()
+        );
+
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("Failed writing updater helper script: {}", e))?;
+
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         std::process::Command::new("cmd")
             .args(["/C", &script_path.to_string_lossy()])
             .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed launching updater script: {}", e))?;
+    }
+
+    #[cfg(unix)]
+    {
+        let script_path = std::env::temp_dir().join("morible_updater.sh");
+        let esc = |p: &Path| p.to_string_lossy().replace('\'', "'\"'\"'");
+        let script = format!(
+            "#!/bin/sh\n\
+             PID='{pid}'\n\
+             OLD='{old}'\n\
+             NEW='{new}'\n\
+             BAK='{bak}'\n\
+             i=0\n\
+             while kill -0 \"$PID\" 2>/dev/null && [ \"$i\" -lt 40 ]; do\n\
+                 i=$((i + 1))\n\
+                 sleep 1\n\
+             done\n\
+             rm -f \"$BAK\"\n\
+             mv -f \"$OLD\" \"$BAK\" 2>/dev/null || true\n\
+             if mv -f \"$NEW\" \"$OLD\"; then\n\
+                 chmod +x \"$OLD\" 2>/dev/null || true\n\
+                 nohup \"$OLD\" >/dev/null 2>&1 &\n\
+             else\n\
+                 [ -f \"$BAK\" ] && mv -f \"$BAK\" \"$OLD\" 2>/dev/null || true\n\
+             fi\n\
+             rm -f -- \"$0\"\n",
+            pid = pid,
+            old = esc(&cur_exe),
+            new = esc(new_exe),
+            bak = esc(&backup_exe),
+        );
+
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("Failed writing updater helper script: {}", e))?;
+
+        std::process::Command::new("sh")
+            .arg(&script_path)
             .spawn()
             .map_err(|e| format!("Failed launching updater script: {}", e))?;
     }
@@ -555,6 +670,14 @@ pub fn open_url_in_browser(url: &str) {
             .args(["/C", "start", "", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
 }
 
@@ -635,5 +758,36 @@ mod tests {
             best.html_url,
             "https://github.com/Moonligh-arch/Morible/releases/tag/desktop-v0.2.2"
         );
+    }
+
+    #[test]
+    fn select_linux_binary_prefers_raw_linux_x64() {
+        let assets = vec![
+            GhAsset {
+                name: "Morible-Desktop-v1.4-linux-x64.tar.gz".into(),
+                browser_download_url: "https://example.com/tar".into(),
+                size: 100,
+            },
+            GhAsset {
+                name: "Morible-Desktop-v1.4-windows-x64.exe".into(),
+                browser_download_url: "https://example.com/exe".into(),
+                size: 200,
+            },
+            GhAsset {
+                name: "Morible-Desktop-v1.4-linux-x64".into(),
+                browser_download_url: "https://example.com/bin".into(),
+                size: 300,
+            },
+        ];
+        let picked = select_linux_binary_asset(&assets).unwrap();
+        assert_eq!(picked.name, "Morible-Desktop-v1.4-linux-x64");
+    }
+
+    #[test]
+    fn validates_pe_and_elf_headers() {
+        assert!(is_valid_executable_header(b"MZ\x90\x00", true));
+        assert!(!is_valid_executable_header(b"\x7fELF", true));
+        assert!(is_valid_executable_header(b"\x7fELF", false));
+        assert!(!is_valid_executable_header(b"MZ", false));
     }
 }

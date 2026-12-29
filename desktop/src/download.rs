@@ -531,5 +531,12 @@ pub fn prune_stream_cache(keep_files: &[&Path]) {
 }
 
 pub fn open_folder_in_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
 }
