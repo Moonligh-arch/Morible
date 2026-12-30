@@ -1,0 +1,42 @@
+name: Build Android (Morible)
+
+on:
+  push:
+    branches:
+      - 'main'
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android.yml'
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Build & Test Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Run unit tests & build Debug/Release APKs
+        working-directory: android
+        run: gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon
+
+      - name: Print APK sizes
+        run: ls -lh android/app/build/outputs/apk/debug/*.apk android/app/build/outputs/apk/release/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: morible-android-apks
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
