@@ -9,6 +9,7 @@ import com.shina.morible.core.db.MoribleDb
 import com.shina.morible.core.network.InnerTubeClient
 import com.shina.morible.core.network.LyricsClient
 import com.shina.morible.core.network.StreamResolver
+import com.shina.morible.player.MoriblePlaybackController
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -47,6 +48,8 @@ class MoribleApp : Application(), ImageLoaderFactory {
     val streamResolver: StreamResolver by lazy { StreamResolver(httpClient) }
 
     val lyricsClient: LyricsClient by lazy { LyricsClient(httpClient) }
+
+    val playback: MoriblePlaybackController by lazy { MoriblePlaybackController(this) }
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)

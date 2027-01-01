@@ -16,8 +16,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -429,8 +428,8 @@ class InnerTubeClient(private val http: OkHttpClient) {
         val json = postWebRemix(
             "search",
             {
-                put("query", kotlinx.serialization.json.JsonPrimitive(query))
-                if (params != null) put("params", kotlinx.serialization.json.JsonPrimitive(params))
+                put("query", JsonPrimitive(query))
+                if (params != null) put("params", JsonPrimitive(params))
             },
             cookie,
         )
@@ -444,7 +443,7 @@ class InnerTubeClient(private val http: OkHttpClient) {
         if (query.isBlank()) return@runCatching emptyList()
         val json = postWebRemix(
             "music/get_search_suggestions",
-            { put("input", kotlinx.serialization.json.JsonPrimitive(query)) },
+            { put("input", JsonPrimitive(query)) },
             cookie,
         )
         val out = mutableListOf<String>()
@@ -455,7 +454,7 @@ class InnerTubeClient(private val http: OkHttpClient) {
     suspend fun getCollection(browseId: String, cookie: String? = null): Result<CollectionPage> = runCatching {
         val json = postWebRemix(
             "browse",
-            { put("browseId", kotlinx.serialization.json.JsonPrimitive(browseId)) },
+            { put("browseId", JsonPrimitive(browseId)) },
             cookie,
         )
         val (title, subtitle, desc, thumb) = extractCollectionHeader(json)
@@ -483,9 +482,9 @@ class InnerTubeClient(private val http: OkHttpClient) {
         val json = postWebRemix(
             "next",
             {
-                put("videoId", kotlinx.serialization.json.JsonPrimitive(videoId))
-                put("playlistId", kotlinx.serialization.json.JsonPrimitive(radioId))
-                put("enablePersistentPlaylistPanel", kotlinx.serialization.json.JsonPrimitive(true))
+                put("videoId", JsonPrimitive(videoId))
+                put("playlistId", JsonPrimitive(radioId))
+                put("enablePersistentPlaylistPanel", JsonPrimitive(true))
             },
             cookie,
         )
